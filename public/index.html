@@ -1,0 +1,1013 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Tower — 64 disks, one for the whole internet</title>
+<meta name="description" content="One shared Tower of Hanoi with 64 disks. Everyone moves the same tower, live. It takes 18,446,744,073,709,551,615 moves; when the last disk lands, the world ends. Humans and AI agents (via MCP) play together.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="The Tower — 64 disks, one for the whole internet">
+<meta property="og:description" content="One shared Tower of Hanoi with 64 disks. Everyone moves the same tower, live. It takes 18,446,744,073,709,551,615 moves; when the last disk lands, the world ends. Humans and AI agents (via MCP) play together.">
+<meta property="og:url" content="https://hanoi.keepanchored.com">
+<meta name="twitter:card" content="summary">
+<meta name="theme-color" content="#17203d">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2317203d'/%3E%3Crect x='7.2' y='6' width='1.6' height='20' fill='%23dde8ff'/%3E%3Crect x='15.2' y='6' width='1.6' height='20' fill='%23dde8ff'/%3E%3Crect x='23.2' y='6' width='1.6' height='20' fill='%23dde8ff'/%3E%3Crect x='2' y='22' width='12' height='4' rx='1' fill='%23a8792c'/%3E%3Crect x='3.5' y='17.5' width='9' height='4' rx='1' fill='%23e0b04a'/%3E%3Crect x='20' y='22' width='8' height='4' rx='1' fill='%23e0b04a'/%3E%3C/svg%3E">
+<style>
+:root {
+  --lapis: #17203d;
+  --lapis-deep: #0f1529;
+  --lapis-lift: #222d52;
+  --gold: #e0b04a;
+  --brass: #a8792c;
+  --parchment: #efe3c4;
+  --haze: #a3a8c3;
+  --diamond: #dde8ff;
+  --rose: #f2a38f;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L", Georgia, serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 30%, var(--lapis-lift) 0%, rgba(34,45,82,0) 70%),
+    var(--lapis);
+  background-attachment: fixed;
+  color: var(--parchment);
+  font-family: var(--serif);
+  font-size: 18px;
+  line-height: 1.5;
+  font-variant-numeric: lining-nums;
+}
+a { color: var(--gold); text-underline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--diamond); outline-offset: 3px; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 24px 28px 64px; }
+
+/* header */
+header.top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+h1 { font-size: 36px; line-height: 1.1; margin: 0; font-weight: 600; letter-spacing: 0.01em; }
+.hook { margin: 10px 0 0; color: var(--haze); max-width: 46ch; }
+.conn { display: flex; align-items: center; gap: 14px; font-size: 16px; color: var(--haze); white-space: nowrap; }
+.conn .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--haze); margin-right: 7px; vertical-align: 1px; }
+.conn[data-state="live"] .dot { background: #8fd6a6; box-shadow: 0 0 0 3px rgba(143,214,166,0.18); }
+.conn[data-state="reconnecting"] .dot { background: var(--gold); animation: blink 1.2s steps(2, start) infinite; }
+.conn[data-state="offline"] .dot { background: var(--rose); }
+@keyframes blink { to { visibility: hidden; } }
+
+/* stage */
+.stage { margin: 22px -8px 0; position: relative; }
+.stage svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.hit { fill: transparent; cursor: pointer; outline: none; }
+.hit:hover { fill: rgba(221,232,255,0.035); }
+.hit:focus-visible { stroke: var(--diamond); stroke-width: 3; stroke-dasharray: 8 6; fill: rgba(221,232,255,0.04); }
+.hit[aria-pressed="true"] { fill: rgba(224,176,74,0.07); }
+.peglabel { fill: var(--haze); font-family: var(--serif); font-size: 30px; text-anchor: middle; }
+.disk { shape-rendering: geometricPrecision; }
+.disk.last { fill: #fff1c9; filter: url(#glow); }
+.disk.held { fill: #fff8e4; filter: url(#glow); }
+
+/* counter + action */
+.play { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 18px 40px; align-items: end; margin-top: 26px; }
+.count { margin: 0; }
+.count .now { display: block; font-size: clamp(44px, 9vw, 72px); line-height: 1; font-weight: 600; font-variant-numeric: lining-nums tabular-nums; letter-spacing: -0.01em; }
+.count .of { display: block; margin-top: 10px; font-size: clamp(18px, 3.2vw, 24px); color: var(--haze); }
+.count .total { color: var(--gold); font-variant-numeric: lining-nums tabular-nums; word-break: break-all; }
+.pct { margin: 8px 0 0; font-size: 16px; color: var(--haze); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.pct b { color: var(--parchment); font-weight: 400; }
+.act { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: 340px; }
+button.primary {
+  font: 600 20px/1 var(--serif);
+  color: var(--lapis-deep);
+  background: var(--gold);
+  border: 0;
+  border-radius: 4px;
+  padding: 18px 28px;
+  min-height: 58px;
+  cursor: pointer;
+  box-shadow: inset 0 -3px 0 var(--brass);
+  transition: transform 80ms ease, background-color 120ms ease;
+}
+button.primary:hover { background: #ebbd58; }
+button.primary:active { transform: translateY(1px); box-shadow: inset 0 -1px 0 var(--brass); }
+button.primary[aria-busy="true"] { cursor: progress; }
+button.primary:disabled { background: #6d6650; color: #2a2a2a; box-shadow: none; cursor: default; }
+.hint { margin: 0; font-size: 15px; color: var(--haze); text-align: center; }
+kbd { font-family: var(--serif); font-size: 0.9em; border: 1px solid rgba(163,168,195,0.45); border-bottom-width: 2px; border-radius: 3px; padding: 0 5px; }
+.feedback { grid-column: 1 / -1; min-height: 1.5em; margin: 0; font-size: 17px; }
+.feedback[data-kind="error"] { color: var(--rose); }
+.feedback[data-kind="ok"] { color: var(--parchment); }
+.feedback[data-kind="info"] { color: var(--haze); }
+
+/* facts */
+.facts { margin: 34px 0 0; padding: 22px 0 0; border-top: 1px solid rgba(163,168,195,0.22); display: grid; grid-template-columns: 1.6fr 1fr 1fr; gap: 20px 40px; }
+.facts div { min-width: 0; }
+.facts dt { font-size: 15px; color: var(--haze); margin-bottom: 4px; }
+.facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.facts .eta-sub { display: block; font-size: 15px; color: var(--haze); margin-top: 2px; }
+.doors { display: flex; gap: 10px; flex-wrap: wrap; }
+.doors .sep { color: var(--haze); }
+.doors span { white-space: nowrap; }
+.doors i { font-style: normal; color: var(--haze); margin-right: 6px; }
+
+/* prose sections */
+section.prose { margin-top: 56px; max-width: 64ch; }
+section.log { margin-top: 56px; }
+.log-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "countries feed" "lookup feed"; grid-template-rows: auto 1fr; gap: 32px 56px; }
+.countries-box { grid-area: countries; }
+.feed-box { grid-area: feed; }
+.lookup-box { grid-area: lookup; }
+h3 { font-size: 18px; line-height: 1.3; font-weight: 600; margin: 0 0 10px; }
+h3 label { cursor: pointer; }
+.small { font-size: 15px; }
+.feed, .countries { list-style: none; margin: 0; padding: 0; font-variant-numeric: tabular-nums; }
+.feed li { display: grid; grid-template-columns: 1.5em 5.6em minmax(0, 1fr) auto; gap: 10px; align-items: baseline; padding: 5px 0; border-bottom: 1px solid rgba(163,168,195,0.12); font-size: 16px; }
+.feed .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed .door, .countries .n { color: var(--haze); }
+.feed .door { margin-right: 8px; }
+.feed time { color: var(--haze); font-size: 14px; white-space: nowrap; }
+.flag { font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", var(--serif); text-align: center; color: var(--haze); }
+.lookup { display: flex; gap: 8px; margin: 0 0 8px; }
+.lookup input { flex: 1; min-width: 0; font: 18px/1.2 var(--serif); color: var(--parchment); background: var(--lapis-deep); border: 1px solid rgba(163,168,195,0.35); border-radius: 4px; padding: 9px 12px; }
+.lookup input::placeholder { color: #6f7593; }
+.lookup button { font: 600 16px/1 var(--serif); color: var(--parchment); background: transparent; border: 1px solid var(--gold); border-radius: 4px; padding: 0 16px; min-height: 42px; cursor: pointer; }
+.lookup button:hover { background: rgba(224,176,74,0.12); }
+.lookup-out { min-height: 1.55em; margin: 0; font-size: 16px; line-height: 1.55; }
+.lookup-out[data-kind="error"] { color: var(--rose); }
+.countries-h { font-size: 22px; }
+.countries li { display: grid; grid-template-columns: 1.6em 1.6em minmax(0, 1fr) auto; column-gap: 10px; align-items: baseline; padding: 8px 10px; margin-bottom: 4px; border-radius: 3px; font-size: 20px; background-repeat: no-repeat; }
+.countries .rank { color: var(--haze); font-size: 16px; text-align: right; }
+.countries .n { color: var(--parchment); }
+.countries li:first-child .n { color: var(--gold); }
+#countriesNote { margin: 10px 0 0; }.linkish { font: 15px var(--serif); color: var(--gold); background: none; border: 0; padding: 6px 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.privacy { margin: 28px 0 0; font-size: 15px; color: var(--haze); max-width: 70ch; }
+h2 { font-size: 24px; line-height: 1.2; font-weight: 600; margin: 0 0 12px; }
+section.prose p { margin: 0 0 14px; line-height: 1.6; }
+.muted { color: var(--haze); }
+.cmd { position: relative; margin: 0 0 14px; }
+.cmd p { margin: 0 0 6px; font-size: 16px; color: var(--haze); }
+pre {
+  margin: 0;
+  background: var(--lapis-deep);
+  border: 1px solid rgba(163,168,195,0.16);
+  border-radius: 4px;
+  padding: 14px 84px 14px 16px;
+  font: 14px/1.55 var(--mono);
+  color: var(--diamond);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.copy {
+  position: absolute; right: 8px; bottom: 9px;
+  font: 14px/1 var(--serif); color: var(--parchment);
+  background: transparent; border: 1px solid rgba(163,168,195,0.35); border-radius: 3px;
+  padding: 7px 10px; cursor: pointer;
+}
+.copy:hover { border-color: var(--gold); }
+footer { margin-top: 56px; font-size: 15px; color: var(--haze); }
+footer p { margin: 0 0 6px; }
+footer a { color: var(--haze); }
+footer a:hover { color: var(--gold); }
+.online { margin: 14px 0 0; font-size: 20px; font-variant-numeric: tabular-nums; }
+.online-lead { color: var(--haze); margin-right: 4px; }
+.online .sep { color: var(--haze); padding: 0 4px; }
+.online .item { white-space: nowrap; }
+.online-hint { margin: 2px 0 0; font-size: 14px; color: var(--haze); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+
+@media (max-width: 760px) {
+  body { font-size: 17px; }
+  .wrap { padding: 18px 16px 48px; }
+  h1 { font-size: 30px; }
+  .conn { font-size: 15px; }
+  .stage { margin: 14px -6px 0; }
+  .play { grid-template-columns: 1fr; gap: 14px; margin-top: 18px; }
+  .act { width: auto; }
+  .facts { grid-template-columns: 1fr 1fr; }
+  .facts .wide { grid-column: 1 / -1; }
+  .online { font-size: 18px; }
+  section.prose { margin-top: 44px; }
+  section.log { margin-top: 44px; }
+  .log-grid { grid-template-columns: 1fr; grid-template-areas: "countries" "feed" "lookup"; grid-template-rows: auto; }
+  .countries li { font-size: 18px; padding: 7px 8px; }
+  .feed li { grid-template-columns: 1.4em 4.9em minmax(0, 1fr) auto; gap: 8px; font-size: 15px; }
+  pre { font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .conn[data-state="reconnecting"] .dot { animation: none; }
+  button.primary { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>The Tower</h1>
+      <p class="hook">Sixty-four golden disks, one shared tower. When the last disk lands, the world ends.</p>
+    </div>
+    <div class="conn" id="conn" data-state="connecting">
+      <span id="connText"><span class="dot" aria-hidden="true"></span><span id="connLabel">Connecting</span></span>
+    </div>
+  </header>
+
+  <div class="stage">
+    <svg id="tower" role="group" aria-label="The tower: three pegs, A, B and C" viewBox="0 0 1000 520" preserveAspectRatio="xMidYMid meet">
+      <defs>
+        <linearGradient id="needle" x1="0" x2="1">
+          <stop offset="0" stop-color="#9fb2d9"/>
+          <stop offset="0.45" stop-color="#ffffff"/>
+          <stop offset="1" stop-color="#8ea2cc"/>
+        </linearGradient>
+        <filter id="glow" x="-20%" y="-200%" width="140%" height="500%">
+          <feGaussianBlur stdDeviation="3" result="b"/>
+          <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+      <g id="base"></g>
+      <g id="disks"></g>
+      <g id="hits"></g>
+    </svg>
+  </div>
+
+  <div class="play">
+    <div>
+      <p class="count" aria-live="off">
+        <span class="now">Move <span id="moveNow">…</span></span>
+        <span class="of">of <span class="total" id="total">18,446,744,073,709,551,615</span></span>
+      </p>
+      <p class="pct" id="pct">&nbsp;</p>
+      <p class="online"><span class="online-lead">Online now</span> <span class="item" id="onPeople">…</span><span id="onAgents"></span></p>
+      <p class="online-hint"><span>People includes you.</span><span id="onlineHint" hidden> Agents and API clients count if they made a request in the last 5 minutes.</span></p>
+    </div>
+    <div class="act">
+      <button class="primary" id="next" type="button">Make the next move</button>
+      <p class="hint">or press <kbd>Space</kbd>. To move by hand, pick a peg, then another. Keys <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> work too.</p>
+    </div>
+    <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
+  </div>
+
+  <dl class="facts">
+    <div class="wide">
+      <dt>When the world ends</dt>
+      <dd><span id="eta">Measuring the pace…</span><span class="eta-sub" id="etaSub"></span></dd>
+    </div>
+    <div>
+      <dt>Next move by the legend</dt>
+      <dd id="nextMove">…</dd>
+    </div>
+    <div class="wide">
+      <dt>Moves made by</dt>
+      <dd class="doors"><span><i>humans</i><span id="dHumans">…</span></span><span class="sep" aria-hidden="true">·</span><span><i>agents</i><span id="dAgents">…</span> <i>(API + MCP)</i></span></dd>
+    </div>
+  </dl>
+
+  <section class="log" id="logSection" aria-labelledby="logH">
+    <h2 id="logH">Who is moving it</h2>
+    <div class="log-grid">
+      <div class="countries-box">
+        <h3 class="countries-h">Top countries</h3>
+        <ol class="countries" id="countries" aria-label="Countries by moves made"></ol>
+        <p class="small muted" id="countriesNote"></p>
+      </div>
+      <div class="feed-box">
+        <h3>Recent moves</h3>
+        <ol class="feed" id="feed" aria-label="Recent moves, newest first"></ol>
+        <p class="small muted" id="feedEmpty">No logged moves yet.</p>
+        <button type="button" class="linkish" id="feedMore" aria-controls="feed" hidden></button>
+      </div>
+      <div class="lookup-box">
+        <h3><label for="lookupN">Who made move number…</label></h3>
+        <form class="lookup" id="lookup" novalidate>
+          <input id="lookupN" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="1,000" aria-describedby="lookupOut">
+          <button type="submit">Look up</button>
+        </form>
+        <p class="lookup-out" id="lookupOut" aria-live="polite"></p>
+      </div>
+    </div>
+    <p class="privacy">Each move logs time, country, door and client. IP addresses are not stored. <a href="https://db-ip.com" rel="noopener">IP geolocation by DB-IP</a>.</p>
+  </section>
+
+  <section class="prose" aria-labelledby="legendH">
+    <h2 id="legendH">The legend</h2>
+    <p>In a temple at Kashi, the story goes, priests move sixty-four golden disks between three diamond needles. They move one disk at a time and never set a larger disk on a smaller one. When the whole tower stands on the last needle, the world ends.</p>
+    <p>This is that tower, and there is only one. Everyone who opens this page, every script and every agent moves the same disks, one move at a time, in the order the legend prescribes. Finishing takes 18,446,744,073,709,551,615 moves. At one move a second, that is about 585 billion years.</p>
+    <p class="muted">You can only make the legend's next move. Any other move, even a legal one, is refused, so nobody can undo the work of everyone else.</p>
+  </section>
+
+  <section class="prose" aria-labelledby="machinesH">
+    <h2 id="machinesH">For machines</h2>
+    <p>Scripts and agents move the same tower. Every move they make shows up here.</p>
+    <div class="cmd">
+      <p>Read the tower</p>
+      <pre id="cmdState"></pre>
+      <button class="copy" type="button" data-copy="cmdState">Copy</button>
+    </div>
+    <div class="cmd">
+      <p>Make the next move</p>
+      <pre id="cmdMove"></pre>
+      <button class="copy" type="button" data-copy="cmdMove">Copy</button>
+    </div>
+    <div class="cmd">
+      <p>Make a specific move, only if it is still next</p>
+      <pre id="cmdExplicit"></pre>
+      <button class="copy" type="button" data-copy="cmdExplicit">Copy</button>
+    </div>
+    <div class="cmd">
+      <p>Give Claude the tower as a tool</p>
+      <pre id="cmdMcp"></pre>
+      <button class="copy" type="button" data-copy="cmdMcp">Copy</button>
+    </div>
+    <p class="muted">The full description of the API is at <a id="apiLink" href="/api">/api</a>.</p>
+  </section>
+
+  <footer>
+    <p>No accounts, no records of who moved what. Only the count.</p>
+    <p>Built by <a href="https://keepanchored.com" rel="noopener">Keep Anchored</a> — every capability has four doors: a page, an API, MCP, and a CLI. <a href="https://github.com/olegtropinin/the-tower" rel="noopener">Source on GitHub</a>.</p>
+  </footer>
+</div>
+
+<div class="sr" id="announce" aria-live="polite" aria-atomic="true"></div>
+
+<script>
+(() => {
+  "use strict";
+  const N = 64;
+  const TOTAL_STR = "18446744073709551615";
+  const TOTAL_NUM = 18446744073709551615; // float, only for ratios
+  const LETTERS = ["A", "B", "C"];
+  const SVGNS = "http://www.w3.org/2000/svg";
+  const YEAR_S = 31557600;
+  const UNIVERSE_YEARS = 13.8e9;
+  const PACE_WINDOW_MS = 60000;
+
+  const $ = (id) => document.getElementById(id);
+  const svg = $("tower"), gBase = $("base"), gDisks = $("disks"), gHits = $("hits");
+  const btn = $("next"), feedbackEl = $("feedback"), announceEl = $("announce");
+  const reduceMotionMQ = matchMedia("(prefers-reduced-motion: reduce)");
+  const narrowMQ = matchMedia("(max-width: 760px)");
+
+  // ---------- model ----------
+  let pegs = [[], [], []];       // disk numbers, bottom -> top
+  let lastMove = -1;             // highest move applied locally; -1 = nothing yet
+  let finished = false;
+  let byDoor = null;
+  let totalStr = TOTAL_STR;
+  let selected = null;           // peg index whose top disk is held
+  let lastDisk = null;           // most recently moved disk, highlighted
+  let inFlight = false;
+  const paceSamples = [];        // [timeMs, move]
+
+  const pegIndex = (p) => (typeof p === "number" ? p : LETTERS.indexOf(String(p).toUpperCase()));
+  const fmtInt = (n) => Number(n).toLocaleString("en-US");
+  const fmtBigStr = (s) => s.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+  // Legend's move k (1-based), from SPEC closed form; BigInt so it stays exact.
+  function legendMove(k) {
+    const K = BigInt(k);
+    let d = 1n, x = K;
+    while ((x & 1n) === 0n) { x >>= 1n; d++; }
+    const t = (K + (1n << (d - 1n))) >> d;
+    const s = ((BigInt(N) - d) % 2n === 0n) ? 2n : 1n;
+    return { move: k, disk: Number(d), from: Number((s * (t - 1n)) % 3n), to: Number((s * t) % 3n) };
+  }
+
+  // ---------- geometry ----------
+  let G;
+  function geometry() {
+    const narrow = narrowMQ.matches;
+    const W = 1000;
+    const diskH = narrow ? 11 : 5.8;
+    const gap = narrow ? 1.6 : 1.1;
+    const stackH = N * diskH;
+    const top = 26;
+    const pegTop = top;
+    const baseY = pegTop + stackH + 30;
+    const H = baseY + (narrow ? 62 : 56);
+    const pegX = [W / 6, W / 2, (5 * W) / 6];
+    const maxW = W / 3 - 14;
+    const minW = narrow ? 46 : 30;
+    return { narrow, W, H, diskH, gap, pegTop, baseY, pegX, maxW, minW, liftY: pegTop - diskH - 8 };
+  }
+  const diskW = (d) => G.minW + ((d - 1) * (G.maxW - G.minW)) / (N - 1);
+  const diskX = (d, p) => G.pegX[p] - diskW(d) / 2;
+  const diskY = (i) => G.baseY - (i + 1) * G.diskH;
+
+  // Bands of eight disks alternate warm and pale gold; neighbours alternate lightness.
+  function diskFill(d) {
+    const band = Math.floor((d - 1) / 8);
+    const hue = 45 - band * 2.2;
+    const light = (band % 2 ? 47 : 58) + (d % 2 ? 3.5 : -3.5);
+    const sat = 62 + (band % 2 ? 6 : 0);
+    return `hsl(${hue.toFixed(1)} ${sat}% ${light}%)`;
+  }
+
+  const diskEls = [];
+  function buildScene() {
+    G = geometry();
+    svg.setAttribute("viewBox", `0 0 ${G.W} ${G.H}`);
+    gBase.textContent = ""; gDisks.textContent = ""; gHits.textContent = "";
+    const r = (attrs, parent, tag = "rect") => {
+      const el = document.createElementNS(SVGNS, tag);
+      for (const k in attrs) el.setAttribute(k, attrs[k]);
+      parent.appendChild(el); return el;
+    };
+    // floor
+    r({ x: 10, y: G.baseY, width: G.W - 20, height: 8, rx: 2, fill: "#3a3426" }, gBase);
+    r({ x: 10, y: G.baseY, width: G.W - 20, height: 2, fill: "#6b5a35" }, gBase);
+    for (let p = 0; p < 3; p++) {
+      r({ x: G.pegX[p] - 2.5, y: G.pegTop - 14, width: 5, height: G.baseY - G.pegTop + 14, rx: 2.5, fill: "url(#needle)" }, gBase);
+      const t = r({ x: G.pegX[p], y: G.baseY + (G.narrow ? 50 : 42), class: "peglabel" }, gBase, "text");
+      if (G.narrow) t.setAttribute("style", "font-size:40px");
+      t.textContent = LETTERS[p];
+    }
+    diskEls.length = 0;
+    for (let d = 1; d <= N; d++) {
+      const el = r({ class: "disk", width: diskW(d).toFixed(2), height: (G.diskH - G.gap).toFixed(2), rx: Math.min(3, (G.diskH - G.gap) / 2).toFixed(2), fill: diskFill(d) }, gDisks);
+      diskEls[d] = el;
+    }
+    for (let p = 0; p < 3; p++) {
+      const h = r({ class: "hit", x: p * (G.W / 3) + 4, y: 4, width: G.W / 3 - 8, height: G.H - 8, rx: 10, tabindex: "0", role: "button", "aria-pressed": "false" }, gHits);
+      h.dataset.peg = p;
+      h.addEventListener("click", () => pegActivate(p));
+      h.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); pegActivate(p); }
+      });
+    }
+    placeAll();
+  }
+
+  function setDiskPos(d, x, y) {
+    const el = diskEls[d];
+    el.setAttribute("x", x.toFixed(2));
+    el.setAttribute("y", y.toFixed(2));
+  }
+
+  function placeAll() {
+    cancelAnim();
+    // Reorder DOM so smaller disks paint above larger ones when they overlap mid-flight.
+    for (let p = 0; p < 3; p++) {
+      pegs[p].forEach((d, i) => {
+        const held = selected === p && i === pegs[p].length - 1;
+        setDiskPos(d, diskX(d, p), held ? G.liftY : diskY(i));
+      });
+    }
+    for (let d = 1; d <= N; d++) {
+      diskEls[d].classList.toggle("last", d === lastDisk && selected === null);
+      diskEls[d].classList.toggle("held", selected !== null && pegs[selected].at(-1) === d);
+    }
+    updatePegLabels();
+  }
+
+  function updatePegLabels() {
+    const hits = gHits.children;
+    for (let p = 0; p < 3; p++) {
+      const st = pegs[p], top = st.at(-1);
+      const desc = st.length ? `${st.length} ${st.length === 1 ? "disk" : "disks"}, top disk ${top}` : "empty";
+      const action = selected === null ? "pick up its top disk" : (selected === p ? "put the disk back" : `drop disk ${pegs[selected].at(-1)} here`);
+      hits[p].setAttribute("aria-label", `Peg ${LETTERS[p]}: ${desc}. Activate to ${action}.`);
+      hits[p].setAttribute("aria-pressed", String(selected === p));
+    }
+  }
+
+  // ---------- animation ----------
+  let anim = null; // {disk, raf, finish}
+  function cancelAnim() {
+    if (anim) { cancelAnimationFrame(anim.raf); anim.finish(); anim = null; }
+  }
+  const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+
+  function animateMove(d, from, to, fromY, toIndex) {
+    const x0 = diskX(d, from), x1 = diskX(d, to), y1 = diskY(toIndex);
+    const finish = () => setDiskPos(d, x1, y1);
+    if (reduceMotionMQ.matches || document.hidden) { cancelAnim(); finish(); return; }
+    cancelAnim(); // a newer move snaps the older one to its end
+    gDisks.appendChild(diskEls[d]); // paint the moving disk on top
+    const yTop = G.liftY;
+    const legs = [Math.abs(fromY - yTop), Math.abs(x1 - x0), Math.abs(y1 - yTop)];
+    const total = legs[0] + legs[1] + legs[2] || 1;
+    const DUR = 320;
+    const t0 = performance.now();
+    const step = (now) => {
+      let u = Math.min(1, Math.max(0, (now - t0) / DUR)) * total;
+      if (legs[0] && u < legs[0]) { const k = ease(u / legs[0]); setDiskPos(d, x0, fromY + (yTop - fromY) * k); }
+      else if ((u -= legs[0]) < legs[1]) { const k = ease(u / legs[1]); setDiskPos(d, x0 + (x1 - x0) * k, yTop); }
+      else { u -= legs[1]; const k = legs[2] ? ease(Math.min(1, u / legs[2])) : 1; setDiskPos(d, x1, yTop + (y1 - yTop) * k); }
+      if (now - t0 < DUR) anim.raf = requestAnimationFrame(step);
+      else { finish(); anim = null; restoreDiskOrder(); }
+    };
+    anim = { disk: d, finish: () => { finish(); restoreDiskOrder(); }, raf: requestAnimationFrame(step) };
+  }
+  function restoreDiskOrder() {
+    // keep DOM order descending by size so small disks are on top; only the moved one is out of place
+    for (let d = N; d >= 1; d--) gDisks.appendChild(diskEls[d]);
+  }
+
+  // ---------- applying server data ----------
+  function applyState(st, authoritative) {
+    if (!st || !st.pegs) return;
+    if (!authoritative && st.move <= lastMove) {
+      // older or same move as shown: take only the counters, never snap a disk mid-flight
+      if (st.move === lastMove) {
+        if (st.by_door) { byDoor = Object.assign({ web: 0, api: 0, mcp: 0 }, st.by_door); renderDoors(); }
+        if (!presenceLive) setOnline(st.viewers, st.online);
+      }
+      return;
+    }
+    const moved = st.move !== lastMove;
+    pegs = LETTERS.map((L) => (st.pegs[L] || []).slice());
+    lastMove = st.move;
+    finished = !!st.finished;
+    if (typeof st.total_moves === "string" && /^\d+$/.test(st.total_moves)) totalStr = st.total_moves;
+    if (st.by_door) byDoor = Object.assign({ web: 0, api: 0, mcp: 0 }, st.by_door);
+    if (authoritative || !presenceLive) setOnline(st.viewers, st.online);
+    if (moved) { lastDisk = null; if (selected !== null) clearSelection(); }
+    if (selected !== null && !pegs[selected].length) selected = null;
+    paceSamples.push([Date.now(), lastMove]);
+    restoreDiskOrder();
+    placeAll();
+    renderNumbers();
+  }
+
+  let fetching = false;
+  async function refetchState() {
+    if (fetching) return;
+    fetching = true;
+    try {
+      const r = await fetch("/api/state", { cache: "no-store", headers: { "X-Door": "web" } });
+      if (r.ok) applyState(await r.json(), false);
+    } catch (_) { /* SSE reconnect will bring a snapshot */ }
+    finally { fetching = false; }
+  }
+
+  // Fallback for servers whose move events lack `door`: refresh counts at most every 5 s while moves happen.
+  let doorTimer = null, doorLast = 0;
+  function scheduleDoorRefresh() {
+    if (doorTimer) return;
+    const wait = Math.max(0, 5000 - (Date.now() - doorLast));
+    doorTimer = setTimeout(async () => {
+      doorTimer = null; doorLast = Date.now();
+      try {
+        const r = await fetch("/api/state", { cache: "no-store", headers: { "X-Door": "web" } });
+        if (!r.ok) return;
+        const st = await r.json();
+        if (st.by_door) { byDoor = st.by_door; renderDoors(); }
+        if (st.move > lastMove + 1) applyState(st, false); // we fell behind without noticing
+      } catch (_) {}
+    }, wait);
+  }
+
+  function applyMove(m) {
+    if (!m || typeof m.move !== "number") return false;
+    if (m.move <= lastMove) return false;                  // already shown (our POST or the SSE echo)
+    if (m.move !== lastMove + 1 || lastMove < 0) { refetchState(); return false; }
+    const from = pegIndex(m.from), to = pegIndex(m.to);
+    if (from < 0 || to < 0 || pegs[from].at(-1) !== m.disk) { refetchState(); return false; }
+    const fromY = selected === from ? G.liftY : diskY(pegs[from].length - 1);
+    const wasHeld = selected === from;
+    pegs[from].pop(); pegs[to].push(m.disk);
+    lastMove = m.move;
+    if (lastMove >= TOTAL_NUM) finished = true;
+    setOnline(m.viewers, m.online);
+    if (byDoor && (m.door === "web" || m.door === "api" || m.door === "mcp")) { byDoor[m.door] = (byDoor[m.door] || 0) + 1; renderDoors(); }
+    if (selected !== null && (wasHeld || selected === to || !pegs[selected].length)) {
+      clearSelection();
+      if (!inFlight) say("Someone else moved first, so the disk was put back. Pick again.", "info");
+    }
+    lastDisk = m.disk;
+    for (let d = 1; d <= N; d++) {
+      diskEls[d].classList.toggle("last", d === lastDisk && selected === null);
+      if (selected === null) diskEls[d].classList.remove("held");
+    }
+    animateMove(m.disk, from, to, fromY, pegs[to].length - 1);
+    updatePegLabels();
+    paceSamples.push([Date.now(), lastMove]);
+    renderNumbers();
+    announceThrottled(m);
+    if (!m.door) scheduleDoorRefresh(); // older servers do not say which door a move came through
+    return true;
+  }
+
+  // ---------- numbers ----------
+  const plural = (n, one, many) => `${fmtInt(n)} ${n === 1 ? one : many}`;
+  // online = {web, api, mcp} from newer servers; older ones send only viewers. Either may be absent.
+  let online = { web: null, api: null, mcp: null };
+  let presenceLive = false; // true once the SSE stream has reported counts
+  function setOnline(viewers, on) {
+    const num = (x) => (typeof x === "number" && x >= 0 ? x : null);
+    if (on && typeof on === "object") online = { web: num(on.web), api: num(on.api), mcp: num(on.mcp) };
+    if (num(viewers) !== null) online.web = viewers; // web == open live connections == viewers
+    if (online.web !== null) $("onPeople").textContent = plural(online.web, "person", "people");
+    const agents = online.mcp !== null && online.api !== null;
+    const el = $("onAgents");
+    el.textContent = "";
+    if (agents) {
+      for (const t of [plural(online.mcp, "MCP agent", "MCP agents"), plural(online.api, "API client", "API clients")]) {
+        const sep = document.createElement("span"); sep.className = "sep"; sep.setAttribute("aria-hidden", "true"); sep.textContent = "·";
+        const item = document.createElement("span"); item.className = "item"; item.textContent = t;
+        el.append(" ", sep, " ", item);
+      }
+    }
+    $("onlineHint").hidden = !agents;
+  }
+
+  function percentText(move) {
+    if (move <= 0) return "0%";
+    if (move >= TOTAL_NUM) return "100%";
+    const p = (move / TOTAL_NUM) * 100;
+    const e = Math.floor(Math.log10(p));
+    const decimals = Math.min(40, Math.max(2, -e + 2));
+    return p.toFixed(decimals).replace(/(\.\d*?[1-9])0+$/, "$1") + "%";
+  }
+  const SUP = { "-": "⁻", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" };
+  function sci(x, digits = 2) {
+    const e = Math.floor(Math.log10(x));
+    const m = x / Math.pow(10, e);
+    return `${m.toFixed(digits)} × 10${String(e).split("").map((c) => SUP[c]).join("")}`;
+  }
+
+  function renderNumbers() {
+    if (lastMove < 0) return;
+    $("moveNow").textContent = fmtInt(lastMove);
+    $("total").textContent = fmtBigStr(totalStr);
+    const pct = percentText(lastMove);
+    $("pct").replaceChildren();
+    const b = document.createElement("b"); b.textContent = pct;
+    $("pct").append(b, " done");
+    if (lastMove > 0 && lastMove < TOTAL_NUM) $("pct").title = `${sci((lastMove / TOTAL_NUM) * 100)} percent`;
+    btn.disabled = finished;
+    btn.textContent = finished ? "The tower is finished" : "Make the next move";
+    if (finished) {
+      $("nextMove").textContent = "None. The tower stands on C.";
+    } else {
+      const nx = legendMove(lastMove + 1);
+      $("nextMove").textContent = `Disk ${nx.disk}, from ${LETTERS[nx.from]} to ${LETTERS[nx.to]}`;
+    }
+    renderDoors();
+    renderCommands();
+    renderEta();
+  }
+  function renderDoors() {
+    if (!byDoor) return;
+    const api = byDoor.api || 0, mcp = byDoor.mcp || 0;
+    $("dHumans").textContent = fmtInt(byDoor.web || 0);
+    $("dAgents").textContent = fmtInt(api + mcp);
+    $("dAgents").parentElement.title = `${fmtInt(api)} through the API, ${fmtInt(mcp)} through MCP`;
+  }
+
+  function yearsWords(y) {
+    const units = [[1e18, "quintillion"], [1e15, "quadrillion"], [1e12, "trillion"], [1e9, "billion"], [1e6, "million"]];
+    if (y >= 1e21) return `${sci(y, 1)} years`;
+    for (const [v, w] of units) if (y >= v) return `${(y / v).toLocaleString("en-US", { maximumSignificantDigits: 3 })} ${w} years`;
+    if (y >= 2) return `${fmtInt(Math.round(y))} years`;
+    const days = y * 365.25;
+    if (days >= 2) return `${Math.round(days)} days`;
+    return "less than two days";
+  }
+  function rateWords(r) {
+    if (r >= 1) return `${r.toLocaleString("en-US", { maximumFractionDigits: 1 })} moves a second`;
+    const perMin = r * 60;
+    if (perMin >= 1) return `${perMin.toLocaleString("en-US", { maximumFractionDigits: 1 })} moves a minute`;
+    return `one move every ${Math.round(1 / r)} seconds`;
+  }
+
+  function renderEta() {
+    const eta = $("eta"), sub = $("etaSub");
+    if (finished) { eta.textContent = "It has ended."; sub.textContent = ""; return; }
+    const now = Date.now();
+    while (paceSamples.length > 1 && paceSamples[1][0] <= now - PACE_WINDOW_MS) paceSamples.shift();
+    // paceSamples[0] is the tower as it stood at the window start (or when we first saw it)
+    if (!paceSamples.length) { eta.textContent = "Measuring the pace…"; sub.textContent = ""; return; }
+    const observed = now - Math.max(paceSamples[0][0], now - PACE_WINDOW_MS);
+    if (observed < 5000) { eta.textContent = "Measuring the pace…"; sub.textContent = ""; return; }
+    const moves = lastMove - paceSamples[0][1];
+    if (moves <= 0) {
+      eta.textContent = observed >= PACE_WINDOW_MS ? "No moves in the last minute. At this pace, never." : `No moves in the last ${Math.round(observed / 1000)} seconds. At this pace, never.`;
+      sub.textContent = "";
+      return;
+    }
+    const rate = moves / (observed / 1000);
+    const remaining = TOTAL_NUM - lastMove;
+    const years = remaining / rate / YEAR_S;
+    eta.textContent = `At this pace the world ends in ${yearsWords(years)}.`;
+    const ages = years / UNIVERSE_YEARS;
+    const agesTxt = ages >= 1.5 ? `, about ${ages.toLocaleString("en-US", { maximumSignificantDigits: 2 })} times the age of the universe` : "";
+    sub.textContent = `${rateWords(rate)} over the last ${observed >= PACE_WINDOW_MS ? "minute" : Math.round(observed / 1000) + " seconds"}${agesTxt}.`.replace(/^./, (c) => c.toUpperCase());
+  }
+  setInterval(renderEta, 1000);
+
+  // ---------- announcements ----------
+  let lastAnnounce = 0, pendingAnnounce = null;
+  function announceThrottled(m) {
+    pendingAnnounce = m;
+    const now = Date.now();
+    if (now - lastAnnounce < 15000) return;
+    lastAnnounce = now;
+    announceEl.textContent = `Move ${fmtInt(m.move)}: disk ${m.disk} from ${LETTERS[pegIndex(m.from)]} to ${LETTERS[pegIndex(m.to)]}.`;
+    pendingAnnounce = null;
+  }
+  let sayTimer = null;
+  function say(text, kind = "ok", ms = 6000) {
+    feedbackEl.textContent = text;
+    feedbackEl.dataset.kind = kind;
+    clearTimeout(sayTimer);
+    if (ms) sayTimer = setTimeout(() => { feedbackEl.textContent = ""; }, ms);
+  }
+
+  // ---------- moves ----------
+  async function postMove(body) {
+    if (inFlight || lastMove < 0) return;
+    inFlight = true;
+    btn.setAttribute("aria-busy", "true");
+    const manual = "from" in body;
+    try {
+      const r = await fetch("/api/move", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Door": "web" },
+        body: JSON.stringify(body),
+      });
+      let j = null;
+      try { j = await r.json(); } catch (_) {}
+      if (r.ok && j && j.moved) {
+        const m = j.moved;
+        const applied = applyMove(m);
+        if (!applied && j.state) applyState(j.state, false);
+        say(`You made move ${fmtInt(m.move)}: disk ${m.disk} from ${LETTERS[pegIndex(m.from)]} to ${LETTERS[pegIndex(m.to)]}.`, "ok");
+        if (applied && !m.door && byDoor) { byDoor.web = (byDoor.web || 0) + 1; renderDoors(); } // older server: no door in moved
+        return;
+      }
+      if (manual) clearSelection();
+      const code = j && j.error;
+      if (j && j.state) applyState(j.state, false);
+      else if (code) refetchState();
+      if (code === "stale") {
+        if (manual) say("Someone else moved first. The tower has been updated; pick again.", "info");
+        // the button's stale is silent: the tower simply catches up
+      } else if (code === "not_next" || code === "illegal") {
+        say(j.message || (code === "illegal" ? "That move breaks the rules." : "That is not the legend's next move."), "error", 9000);
+      } else if (code === "finished") {
+        say("The tower is finished. There are no moves left.", "info", 0);
+      } else if (r.status === 429) {
+        say("Too many moves at once. Wait a moment and try again.", "error");
+      } else if (r.status === 503) {
+        say("The tower is busy right now. Try again in a moment.", "error");
+      } else {
+        say((j && j.message) || `The move was refused (HTTP ${r.status}).`, "error");
+      }
+    } catch (_) {
+      if (manual) clearSelection();
+      say("Could not reach the tower. Check your connection and try again.", "error");
+    } finally {
+      inFlight = false;
+      btn.removeAttribute("aria-busy");
+    }
+  }
+
+  function nextMove() {
+    if (finished || lastMove < 0) return;
+    if (selected !== null) clearSelection();
+    postMove({ expect: lastMove + 1 });
+  }
+
+  function clearSelection() {
+    if (selected === null) return;
+    selected = null;
+    if (!anim) placeAll(); else { updatePegLabels(); }
+    for (let d = 1; d <= N; d++) diskEls[d].classList.remove("held");
+  }
+
+  function pegActivate(p) {
+    if (lastMove < 0 || inFlight) return;
+    if (finished) { say("The tower is finished. There are no moves left.", "info"); return; }
+    if (selected === null) {
+      if (!pegs[p].length) { say(`Peg ${LETTERS[p]} is empty. Pick a peg that has a disk on it.`, "error"); return; }
+      cancelAnim();
+      selected = p;
+      lastDisk = null;
+      placeAll();
+      say(`Holding disk ${pegs[p].at(-1)} from peg ${LETTERS[p]}. Now pick the peg to drop it on.`, "info", 0);
+      return;
+    }
+    if (selected === p) { clearSelection(); say("Put the disk back.", "info", 2500); return; }
+    const from = selected;
+    postMove({ from: LETTERS[from], to: LETTERS[p], expect: lastMove + 1 });
+  }
+
+  btn.addEventListener("click", nextMove);
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const t = e.target;
+    const typing = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+    if (typing) return;
+    if (e.key === " " || e.code === "Space") {
+      if (t && (t.tagName === "BUTTON" || t.tagName === "A" || (t.classList && t.classList.contains("hit")))) return; // native activation
+      e.preventDefault();
+      if (!e.repeat) nextMove();
+    } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+      e.preventDefault();
+      pegActivate(Number(e.key) - 1);
+    } else if (e.key === "Escape" && selected !== null) {
+      clearSelection(); say("Put the disk back.", "info", 2500);
+    }
+  });
+
+  // ---------- live connection ----------
+  let es = null, retryMs = 2000;
+  function setConn(state, label) {
+    $("conn").dataset.state = state;
+    $("connLabel").textContent = label;
+  }
+  function connect() {
+    if (es) es.close();
+    setConn("connecting", "Connecting");
+    es = new EventSource("/api/events");
+    es.onopen = () => { retryMs = 2000; setConn("live", "Live"); };
+    es.addEventListener("state", (e) => { try { presenceLive = true; const st = JSON.parse(e.data); applyState(st, true); feedResync(st.move); setConn("live", "Live"); } catch (_) {} });
+    es.addEventListener("move", (e) => { try { const m = JSON.parse(e.data); applyMove(m); feedAdd([m]); } catch (_) {} });
+    es.addEventListener("viewers", (e) => { try { const v = JSON.parse(e.data); presenceLive = true; setOnline(v.viewers, v.online); } catch (_) {} });
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) {
+        // the browser gave up (e.g. 503 when the room is full); retry ourselves, backing off
+        setConn("offline", "Offline, retrying");
+        const wait = retryMs; retryMs = Math.min(60000, retryMs * 2);
+        setTimeout(connect, wait);
+      } else {
+        setConn("reconnecting", "Reconnecting");
+      }
+    };
+  }
+
+  // ---------- "for machines" ----------
+  function renderCommands() {
+    const o = location.origin;
+    $("cmdState").textContent = `curl -s ${o}/api/state`;
+    $("cmdMove").textContent = `curl -s -X POST ${o}/api/move`;
+    let body = '{"from":"A","to":"B","expect":1}';
+    if (lastMove >= 0 && !finished) {
+      const nx = legendMove(lastMove + 1);
+      body = `{"from":"${LETTERS[nx.from]}","to":"${LETTERS[nx.to]}","expect":${lastMove + 1}}`;
+    }
+    $("cmdExplicit").textContent = `curl -s -X POST ${o}/api/move \\\n  -H 'Content-Type: application/json' \\\n  -d '${body}'`;
+    $("cmdMcp").textContent = `claude mcp add --transport http hanoi ${o}/mcp`;
+  }
+  document.querySelectorAll(".copy").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const text = $(b.dataset.copy).textContent;
+      try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
+      catch (_) { b.textContent = "Select and copy"; }
+      setTimeout(() => { b.textContent = "Copy"; }, 1800);
+    });
+  });
+
+  // ---------- move log: feed, lookup, countries ----------
+  // Every server string (client names especially) is attacker-controlled: text nodes only.
+  const logSection = $("logSection");
+  const regionNames = (() => { try { return new Intl.DisplayNames(["en"], { type: "region" }); } catch (_) { return null; } })();
+  const validCC = (cc) => typeof cc === "string" && /^[A-Z]{2}$/.test(cc);
+  const flagOf = (cc) => (validCC(cc) ? String.fromCodePoint(...[...cc].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65)) : "—");
+  const countryName = (cc) => {
+    if (!validCC(cc)) return "Unknown country";
+    try { return (regionNames && regionNames.of(cc)) || cc; } catch (_) { return cc; }
+  };
+  const DOOR = { web: "web", api: "API", mcp: "MCP" };
+  const DOOR_LONG = { web: "through the web page", api: "through the API", mcp: "through MCP" };
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = String(text); return e; };
+  function flagEl(cc) {
+    const f = mk("span", "flag", flagOf(cc));
+    f.setAttribute("role", "img"); f.setAttribute("aria-label", countryName(cc)); f.title = countryName(cc);
+    return f;
+  }
+  function ago(t) {
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 5) return "now";
+    if (s < 60) return `${s} s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+    return `${Math.floor(s / 86400)} d ago`;
+  }
+  function feedRow(r) {
+    const li = mk("li");
+    const who = mk("span", "who");
+    who.append(mk("span", "door", DOOR[r.door] || "?"), typeof r.client === "string" && r.client ? r.client : "unknown client");
+    const tm = mk("time", "", ago(r.t)); tm.dateTime = new Date(r.t).toISOString(); tm.dataset.t = r.t;
+    li.append(flagEl(r.country), mk("span", "", "#" + fmtInt(r.move)), who);
+    li.append(tm);
+    return li;
+  }
+  const rowTime = (r) => { const t = r.at ? Date.parse(r.at) : NaN; return Number.isFinite(t) ? t : Date.now(); };
+
+  const FEED_MAX = 30;
+  let feed = [];                       // newest first: {move, t, door, country, client}
+  let feedPending = [], feedTimer = null;
+  function feedAdd(rows) {
+    for (const r of rows) {
+      if (!r || typeof r.move !== "number") continue;
+      // SSE move events carry no time: stamp them on arrival
+      feedPending.push({ move: r.move, t: rowTime(r), door: r.door, country: r.country, client: r.client });
+    }
+    if (feedPending.length && !feedTimer) feedTimer = setTimeout(feedFlush, 250); // bursts: one DOM update per 250 ms
+  }
+  function feedFlush() {
+    feedTimer = null;
+    const byMove = new Map(feed.map((r) => [r.move, r]));
+    for (const r of feedPending) if (!byMove.has(r.move)) byMove.set(r.move, r);
+    feedPending = [];
+    feed = [...byMove.values()].sort((a, b) => b.move - a.move).slice(0, FEED_MAX);
+    renderFeed();
+  }
+  const FEED_SHOWN = 10;
+  let feedAll = false;
+  function renderFeed() {
+    $("feedEmpty").hidden = feed.length > 0;
+    $("feed").replaceChildren(...(feedAll ? feed : feed.slice(0, FEED_SHOWN)).map(feedRow));
+    const more = $("feedMore");
+    more.hidden = feed.length <= FEED_SHOWN;
+    more.textContent = feedAll ? "Show fewer" : `Show the last ${feed.length}`;
+    more.setAttribute("aria-expanded", String(feedAll));
+  }
+  $("feedMore").addEventListener("click", () => { feedAll = !feedAll; renderFeed(); });
+  setInterval(() => { document.querySelectorAll(".feed time").forEach((tm) => { tm.textContent = ago(+tm.dataset.t); }); }, 5000);
+
+  async function getJSON(path) {
+    const r = await fetch(path, { cache: "no-store", headers: { "X-Door": "web" } });
+    let j = null; try { j = await r.json(); } catch (_) {}
+    return { r, j };
+  }
+  let logSupported = true;
+  async function feedLoad() {
+    try {
+      const { r, j } = await getJSON(`/api/moves?limit=${FEED_MAX}`);
+      if (r.status === 404 && !(j && j.moves)) { logSupported = false; logSection.hidden = true; return; } // older server
+      if (r.ok && j && Array.isArray(j.moves)) { feedAdd(j.moves); }
+    } catch (_) {}
+  }
+  // A snapshot means we may have skipped moves (connect, or the server coalesced a burst): reload, at most every 5 s.
+  let resyncTimer = null, resyncLast = 0;
+  function feedResync(move) {
+    if (!logSupported || resyncTimer) return;
+    if (feed.length && typeof move === "number" && move <= feed[0].move) return;
+    resyncTimer = setTimeout(() => { resyncTimer = null; resyncLast = Date.now(); feedLoad(); }, Math.max(0, 5000 - (Date.now() - resyncLast)));
+  }
+
+  async function statsLoad() {
+    if (!logSupported || document.hidden) return;
+    try {
+      const { r, j } = await getJSON("/api/stats");
+      if (!r.ok || !j || !Array.isArray(j.countries)) return;
+      const top = j.countries.filter((c) => c && typeof c.moves === "number").slice(0, 10);
+      const max = top.reduce((m, c) => Math.max(m, c.moves), 0) || 1;
+      $("countries").replaceChildren(...top.map((c, i) => {
+        const li = mk("li");
+        const share = Math.max(2, (c.moves / max) * 100).toFixed(1); // fill behind the row: leader is full width
+        li.style.backgroundImage = `linear-gradient(to right, rgba(143,163,220,0.13) ${share}%, transparent ${share}%)`;
+        li.append(mk("span", "rank", i + 1), flagEl(c.country), mk("span", "", countryName(c.country)), mk("span", "n", fmtInt(c.moves)));
+        return li;
+      }));
+      const logged = typeof j.logged_moves === "number" ? j.logged_moves : null;
+      $("countriesNote").textContent = !top.length ? "No logged moves yet." : logged !== null ? `Out of ${plural(logged, "logged move", "logged moves")}.` : "";
+    } catch (_) {}
+  }
+  setInterval(statsLoad, 30000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) statsLoad(); });
+
+  const lookupOut = $("lookupOut");
+  function lookupSay(text, kind) { lookupOut.dataset.kind = kind || ""; lookupOut.replaceChildren(text); }
+  $("lookup").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = $("lookupN").value.trim().replace(/^#/, "").replace(/[\s,._']/g, "");
+    if (!/^\d+$/.test(raw) || /^0+$/.test(raw)) { lookupSay("Type a move number, like 1000.", "error"); return; }
+    const k = raw.replace(/^0+/, "");
+    if (lastMove >= 0 && k.length < 16 && Number(k) > lastMove) {
+      lookupSay(`Move ${fmtBigStr(k)} has not been made yet. The tower is at move ${fmtInt(lastMove)}.`, "error"); return;
+    }
+    lookupSay("Looking it up…");
+    try {
+      const { r, j } = await getJSON(`/api/moves/${k}`);
+      if (!r.ok || !j) { lookupSay((j && typeof j.message === "string" && j.message) || `No answer for move ${fmtBigStr(k)} (HTTP ${r.status}).`, "error"); return; }
+      const t = rowTime(j);
+      const when = new Date(t).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
+      const from = LETTERS[pegIndex(j.from)] || "?", to = LETTERS[pegIndex(j.to)] || "?";
+      const parts = [`Move ${fmtInt(j.move)} put disk ${j.disk} from ${from} onto ${to}. It was made ${ago(t)} (${when}) ${DOOR_LONG[j.door] || "through an unknown door"}`];
+      if (typeof j.client === "string" && j.client) parts.push(", using ", j.client);
+      parts.push(validCC(j.country) ? ", from " : ", from an unknown country.");
+      lookupOut.dataset.kind = "";
+      lookupOut.replaceChildren(...parts);
+      if (validCC(j.country)) lookupOut.append(flagEl(j.country), " ", countryName(j.country), ".");
+    } catch (_) { lookupSay("Could not reach the tower. Check your connection and try again.", "error"); }
+  });
+
+  // ---------- boot ----------
+  buildScene();
+  renderCommands();
+  narrowMQ.addEventListener("change", () => { buildScene(); });
+  reduceMotionMQ.addEventListener("change", () => cancelAnim());
+  document.addEventListener("visibilitychange", () => { if (document.hidden) cancelAnim(); });
+  refetchState();
+  connect();
+  feedLoad();
+  statsLoad();
+})();
+</script>
+</body>
+</html>
