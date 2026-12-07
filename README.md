@@ -60,8 +60,9 @@ and `move_stats`.
 Every move is logged publicly with its time, door, country and client — nothing that
 identifies a person, and no per-visitor history. **IP addresses are never stored**: not in
 the database, not in the application log. The address of a request is used for a country
-lookup and the 5-minute "online" count (kept in memory only, pruned as it expires), then
-dropped. The client name is what the client declares (MCP `clientInfo`, or a short token
+lookup and the 5-minute "online" count, then dropped. That count keeps only a keyed hash of
+the address, under a random key made at process start and never stored, so not even memory
+holds an address. The client name is what the client declares (MCP `clientInfo`, or a short token
 from `User-Agent`), cut to 40 printable ASCII characters with markup characters removed.
 There are no free-text names. nginx access logs are outside this application.
 
@@ -88,10 +89,10 @@ IP geolocation by [DB-IP](https://db-ip.com) (IP to Country Lite, CC BY 4.0).
   viewer's backlog lands in that bounded queue rather than piling up in the kernel.
 - **Standard library only.** `http.server`, `sqlite3`, `threading`: nothing to install,
   nothing to update; four Python files to deploy next to `public/`.
-- **Who is online is memory, not data.** `online.api` / `online.mcp` count distinct client
-  addresses seen in the last 5 minutes (nginx's `X-Real-IP`, trusted only from a loopback
-  peer). They live in a dict that is pruned on every read and never written to disk or
-  logged; a restart resets the counts to zero.
+- **Who is online is memory, not data.** `online.api` / `online.mcp` count distinct clients
+  seen in the last 5 minutes (by nginx's `X-Real-IP`, trusted only from a loopback peer),
+  keyed by an HMAC of the address under a per-process random key. The dict is pruned on
+  every read and never written to disk or logged; a restart resets the counts to zero.
 - **The log row commits with the counter.** One transaction updates the counter and inserts
   the move's row, so there is never a move without its log entry or the other way round.
   The key is the move number as 20-digit zero-padded TEXT: it passes 2^63 like the counter,

@@ -12,10 +12,14 @@ SSH=(ssh -o BatchMode=yes -i "$KEY" "$PVE")
 
 make check >/dev/null || { echo "make check failed: not deploying" >&2; exit 1; }
 
-tar czf /tmp/hanoi.tgz server.py tower.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
+tar czf /tmp/hanoi.tgz server.py tower.py geoip.py movelog.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
 scp -q -i "$KEY" /tmp/hanoi.tgz "$PVE:/tmp/hanoi.tgz"
 "${SSH[@]}" "pct push $CT /tmp/hanoi.tgz /tmp/hanoi.tgz && pct exec $CT -- bash -ec '
-  mkdir -p /opt/hanoi && tar xzf /tmp/hanoi.tgz -C /opt/hanoi
+  mkdir -p /opt/hanoi/data && tar xzf /tmp/hanoi.tgz -C /opt/hanoi
+  # DB-IP Lite country file (CC BY 4.0): fetch this month once; keep the last good copy on failure.
+  F=/opt/hanoi/data/dbip-country-lite-$(date -u +%Y-%m).csv.gz
+  if [ ! -s \$F ]; then curl -fsSL -o \$F.tmp https://download.db-ip.com/free/\$(basename \$F) && mv \$F.tmp \$F || rm -f \$F.tmp; fi
+  ln -sfn \$(ls -1 /opt/hanoi/data/dbip-country-lite-*.csv.gz | tail -1) /opt/hanoi/data/dbip-country-lite.csv.gz
   install -m 644 /opt/hanoi/deploy/hanoi-web.service /etc/systemd/system/hanoi-web.service
   install -m 644 /opt/hanoi/deploy/nginx-hanoi.conf /etc/nginx/conf.d/hanoi.conf
   systemctl daemon-reload && systemctl enable -q hanoi-web && systemctl restart hanoi-web
