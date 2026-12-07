@@ -53,7 +53,6 @@ h1 { font-size: 36px; line-height: 1.1; margin: 0; font-weight: 600; letter-spac
 .conn .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--haze); margin-right: 7px; vertical-align: 1px; }
 .conn[data-state="live"] .dot { background: #8fd6a6; box-shadow: 0 0 0 3px rgba(143,214,166,0.18); }
 .conn[data-state="reconnecting"] .dot { background: var(--gold); animation: blink 1.2s steps(2, start) infinite; }
-.conn[data-state="offline"] .dot { background: var(--rose); }
 @keyframes blink { to { visibility: hidden; } }
 
 /* stage */
@@ -276,6 +275,7 @@ footer a:hover { color: var(--gold); }
         <ol class="feed" id="feed" aria-label="Recent moves, newest first"></ol>
         <p class="small muted" id="feedEmpty">No logged moves yet.</p>
         <button type="button" class="linkish" id="feedMore" aria-controls="feed" hidden></button>
+        <p class="small muted">Client names are self-declared by the software that made the move.</p>
       </div>
       <div class="lookup-box">
         <h3><label for="lookupN">Who made move number…</label></h3>
@@ -286,7 +286,7 @@ footer a:hover { color: var(--gold); }
         <p class="lookup-out" id="lookupOut" aria-live="polite"></p>
       </div>
     </div>
-    <p class="privacy">Each move logs time, country, door and client. IP addresses are not stored. <a href="https://db-ip.com" rel="noopener">IP geolocation by DB-IP</a>.</p>
+    <p class="privacy">Each move logs time, country, door and client. IP addresses are not stored — not with moves and not in access logs. <a href="https://db-ip.com" rel="noopener">IP geolocation by DB-IP</a>.</p>
   </section>
 
   <section class="prose" aria-labelledby="legendH">
@@ -505,14 +505,14 @@ footer a:hover { color: var(--gold); }
   }
 
   // ---------- applying server data ----------
-  function applyState(st, authoritative) {
-    if (!st || !st.pegs) return;
-    if (!authoritative && st.move <= lastMove) {
-      // older or same move as shown: take only the counters, never snap a disk mid-flight
-      if (st.move === lastMove) {
-        if (st.by_door) { byDoor = Object.assign({ web: 0, api: 0, mcp: 0 }, st.by_door); renderDoors(); }
-        if (!presenceLive) setOnline(st.viewers, st.online);
-      }
+  // fromStream: the snapshot came on the live stream, which is the source of truth for presence counts.
+  function applyState(st, fromStream) {
+    if (!st || !st.pegs || typeof st.move !== "number") return;
+    if (lastMove >= 0 && st.move <= lastMove) {
+      // The tower never moves backwards (a snapshot can lag our own POST), and a same-move snapshot
+      // never snaps a disk mid-flight: take only the counters.
+      if (fromStream || !presenceLive) setOnline(st.viewers, st.online);
+      if (st.move === lastMove && st.by_door) { byDoor = Object.assign({ web: 0, api: 0, mcp: 0 }, st.by_door); renderDoors(); }
       return;
     }
     const moved = st.move !== lastMove;
@@ -521,7 +521,7 @@ footer a:hover { color: var(--gold); }
     finished = !!st.finished;
     if (typeof st.total_moves === "string" && /^\d+$/.test(st.total_moves)) totalStr = st.total_moves;
     if (st.by_door) byDoor = Object.assign({ web: 0, api: 0, mcp: 0 }, st.by_door);
-    if (authoritative || !presenceLive) setOnline(st.viewers, st.online);
+    if (fromStream || !presenceLive) setOnline(st.viewers, st.online);
     if (moved) { lastDisk = null; if (selected !== null) clearSelection(); }
     if (selected !== null && !pegs[selected].length) selected = null;
     paceSamples.push([Date.now(), lastMove]);
@@ -731,8 +731,13 @@ footer a:hover { color: var(--gold); }
       try { j = await r.json(); } catch (_) {}
       if (r.ok && j && j.moved) {
         const m = j.moved;
-        const applied = applyMove(m);
-        if (!applied && j.state) applyState(j.state, false);
+        let applied = false;
+        if (j.state && typeof j.state.move === "number" && m.move > lastMove + 1) {
+          applyState(j.state, false); // we had missed moves: the response already holds the fresh tower, no extra GET
+        } else {
+          applied = applyMove(m);
+          if (!applied && j.state) applyState(j.state, false);
+        }
         say(`You made move ${fmtInt(m.move)}: disk ${m.disk} from ${LETTERS[pegIndex(m.from)]} to ${LETTERS[pegIndex(m.to)]}.`, "ok");
         if (applied && !m.door && byDoor) { byDoor.web = (byDoor.web || 0) + 1; renderDoors(); } // older server: no door in moved
         return;
@@ -813,30 +818,56 @@ footer a:hover { color: var(--gold); }
   });
 
   // ---------- live connection ----------
-  let es = null, retryMs = 2000;
+  let es = null, attempt = 0, reconnectTimer = null, everOpened = false, paused = false, hiddenTimer = null;
+  // Every reconnect is ours, never the browser's: on a non-200 (429, 502, 503) EventSource closes for good,
+  // and on a dropped connection it retries after the server's fixed `retry:`, so a restart would bring
+  // every open tab back in the same second. The first retry waits a random 0–5 s (1000 tabs ≈ 200/s);
+  // after that the base doubles (4, 8, 16 s, capped at 30 s) with jitter ±50 %. Reset when a stream opens.
+  // A (re)connect costs the stream plus at most one feed reload: the stream opens with a `state` snapshot.
+  function reconnectDelay() {
+    const d = attempt === 0 ? Math.random() * 5000 : Math.min(30000, 1000 * Math.pow(2, attempt + 1)) * (0.5 + Math.random());
+    attempt++;
+    return d;
+  }
   function setConn(state, label) {
     $("conn").dataset.state = state;
     $("connLabel").textContent = label;
   }
   function connect() {
+    reconnectTimer = null;
+    if (paused) return;
     if (es) es.close();
-    setConn("connecting", "Connecting");
-    es = new EventSource("/api/events");
-    es.onopen = () => { retryMs = 2000; setConn("live", "Live"); };
+    if (!everOpened) setConn("connecting", "Connecting");
+    const source = (es = new EventSource("/api/events"));
+    es.onopen = () => { attempt = 0; everOpened = true; setConn("live", "Live"); };
     es.addEventListener("state", (e) => { try { presenceLive = true; const st = JSON.parse(e.data); applyState(st, true); feedResync(st.move); setConn("live", "Live"); } catch (_) {} });
     es.addEventListener("move", (e) => { try { const m = JSON.parse(e.data); applyMove(m); feedAdd([m]); } catch (_) {} });
     es.addEventListener("viewers", (e) => { try { const v = JSON.parse(e.data); presenceLive = true; setOnline(v.viewers, v.online); } catch (_) {} });
     es.onerror = () => {
-      if (es.readyState === EventSource.CLOSED) {
-        // the browser gave up (e.g. 503 when the room is full); retry ourselves, backing off
-        setConn("offline", "Offline, retrying");
-        const wait = retryMs; retryMs = Math.min(60000, retryMs * 2);
-        setTimeout(connect, wait);
-      } else {
-        setConn("reconnecting", "Reconnecting");
-      }
+      if (source !== es) return;
+      source.close(); // stop the browser's own unjittered retry
+      es = null;
+      presenceLive = false;
+      setConn("reconnecting", "Reconnecting");
+      if (lastMove < 0) refetchState(); // never had a tower (e.g. 503 at the viewer cap): draw it once anyway
+      if (!reconnectTimer) reconnectTimer = setTimeout(connect, reconnectDelay());
     };
   }
+  // A tab hidden for a minute lets go of its stream; it reconnects when it is looked at again.
+  function pauseStream() {
+    hiddenTimer = null;
+    if (!document.hidden) return;
+    paused = true;
+    clearTimeout(reconnectTimer); reconnectTimer = null;
+    if (es) { es.close(); es = null; }
+    presenceLive = false;
+    setConn("paused", "Paused");
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { if (!paused && !hiddenTimer) hiddenTimer = setTimeout(pauseStream, 60000); return; }
+    clearTimeout(hiddenTimer); hiddenTimer = null;
+    if (paused) { paused = false; attempt = 0; setConn("reconnecting", "Reconnecting"); connect(); }
+  });
 
   // ---------- "for machines" ----------
   function renderCommands() {
@@ -889,7 +920,9 @@ footer a:hover { color: var(--gold); }
   function feedRow(r) {
     const li = mk("li");
     const who = mk("span", "who");
-    who.append(mk("span", "door", DOOR[r.door] || "?"), typeof r.client === "string" && r.client ? r.client : "unknown client");
+    const client = mk("span", "", typeof r.client === "string" && r.client ? r.client : "unknown client");
+    client.title = "Client name, self-declared";
+    who.append(mk("span", "door", DOOR[r.door] || "?"), client);
     const tm = mk("time", "", ago(r.t)); tm.dateTime = new Date(r.t).toISOString(); tm.dataset.t = r.t;
     li.append(flagEl(r.country), mk("span", "", "#" + fmtInt(r.move)), who);
     li.append(tm);
@@ -936,6 +969,7 @@ footer a:hover { color: var(--gold); }
   }
   let logSupported = true;
   async function feedLoad() {
+    if (!logSupported) return;
     try {
       const { r, j } = await getJSON(`/api/moves?limit=${FEED_MAX}`);
       if (r.status === 404 && !(j && j.moves)) { logSupported = false; logSection.hidden = true; return; } // older server
@@ -969,7 +1003,6 @@ footer a:hover { color: var(--gold); }
     } catch (_) {}
   }
   setInterval(statsLoad, 30000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) statsLoad(); });
 
   const lookupOut = $("lookupOut");
   function lookupSay(text, kind) { lookupOut.dataset.kind = kind || ""; lookupOut.replaceChildren(text); }
@@ -989,7 +1022,7 @@ footer a:hover { color: var(--gold); }
       const when = new Date(t).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
       const from = LETTERS[pegIndex(j.from)] || "?", to = LETTERS[pegIndex(j.to)] || "?";
       const parts = [`Move ${fmtInt(j.move)} put disk ${j.disk} from ${from} onto ${to}. It was made ${ago(t)} (${when}) ${DOOR_LONG[j.door] || "through an unknown door"}`];
-      if (typeof j.client === "string" && j.client) parts.push(", using ", j.client);
+      if (typeof j.client === "string" && j.client) parts.push(", using ", j.client, " (self-declared)");
       parts.push(validCC(j.country) ? ", from " : ", from an unknown country.");
       lookupOut.dataset.kind = "";
       lookupOut.replaceChildren(...parts);
@@ -1003,9 +1036,7 @@ footer a:hover { color: var(--gold); }
   narrowMQ.addEventListener("change", () => { buildScene(); });
   reduceMotionMQ.addEventListener("change", () => cancelAnim());
   document.addEventListener("visibilitychange", () => { if (document.hidden) cancelAnim(); });
-  refetchState();
-  connect();
-  feedLoad();
+  connect();   // the stream's opening `state` draws the tower and triggers the first feed load
   statsLoad();
 })();
 </script>
