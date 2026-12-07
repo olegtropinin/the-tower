@@ -65,6 +65,15 @@ already past 2^53.
 `pegs` lists disks bottom → top. `next` is `null` when finished. `viewers` = open SSE
 connections right now. `by_door` counts moves made through each door (persisted).
 
+`online` = `{"web": k, "api": k, "mcp": k}` — who is here right now, per door:
+- `web` = open SSE connections (same number as `viewers`).
+- `api` = distinct clients that made any `/api/state` or `/api/move` request without
+  `X-Door: web` in the last 5 minutes.
+- `mcp` = distinct clients that made any `POST /mcp` request in the last 5 minutes.
+- A client is the remote address — `X-Real-IP` when the TCP peer is 127.0.0.1 (nginx),
+  else the peer address. Kept **in memory only**, never written to disk or logs as a
+  list; expired entries are dropped. Restart resets it to zero, which is honest.
+
 ## HTTP API
 
 | Method + path | Body | Result |
@@ -92,11 +101,14 @@ Door attribution: header `X-Door: web` → counted as `web`; any other request t
 
 - `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 - On connect: `event: state` with the full state object.
-- On each move: `event: move` with `{"move","disk","from","to","viewers"}`.
+- On each move: `event: move` with `{"move","disk","from","to","door","viewers"}`
+  (`door` is `web`, `api` or `mcp`, so pages can update `by_door` live).
 - Coalescing: if a client is more than 20 moves behind (burst), send it one
   `event: state` snapshot instead of the backlog. The client never assumes it saw
   every move: if `move != last_seen + 1`, it re-renders from the snapshot / refetches.
-- When viewer count changes: `event: viewers` `{"viewers": k}`.
+- When any online count changes: `event: viewers` `{"viewers": k, "online": {...}}`.
+  The api/mcp windows expire with time, so the server re-checks them every ~10 s and
+  broadcasts when a number changed.
 - Comment heartbeat `: ping` every 15 s. Cap concurrent SSE clients (default 1000,
   env `HANOI_MAX_VIEWERS`); beyond → `503`.
 

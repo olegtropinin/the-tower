@@ -1,0 +1,25 @@
+[Unit]
+Description=The Tower (shared 64-disk Tower of Hanoi) at hanoi.keepanchored.com
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/hanoi
+Environment=PORT=3004
+Environment=BIND=127.0.0.1
+Environment=HANOI_DB=/var/lib/hanoi/hanoi.db
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 server.py
+Restart=always
+RestartSec=3
+StateDirectory=hanoi
+StateDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
