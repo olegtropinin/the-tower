@@ -18,8 +18,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import geoip
+import movelog
 import server
 import tower
+from test_movelog import write_fixture
 
 HERE = Path(__file__).resolve().parent
 LAST = 2**64 - 1
@@ -180,7 +183,7 @@ class Plumbing(ServerTest):
 
     def test_healthz_reads_the_database(self):
         self.srv.move()
-        self.assertEqual(self.srv.request("GET", "/healthz")[:2], (200, {"ok": True, "move": 1}))
+        self.assertEqual(self.srv.request("GET", "/healthz")[:2], (200, {"ok": True, "move": 1, "geoip": False}))
 
     def test_healthz_is_503_when_the_database_is_gone(self):
         for suffix in ("", "-wal", "-shm"):
@@ -289,7 +292,8 @@ class Events(ServerTest):
             self.assertEqual((event, state["move"], state["viewers"]), ("state", 0, 1))
             self.srv.move()
             self.assertEqual(sse.next_event(), ("move", {"move": 1, "disk": 1, "from": "A", "to": "B",
-                                                         "door": "api", "viewers": 1}))
+                                                         "door": "api", "viewers": 1, "country": None,
+                                                         "client": None}))
             self.srv.move(headers={"X-Door": "web"})
             self.assertEqual(sse.next_event()[1]["door"], "web")
         finally:
@@ -420,6 +424,13 @@ class Online(ServerTest):
         self.srv.move(headers={"X-Real-IP": "203.0.113.8"})
         self.assertEqual(self.online()["api"], 2)
 
+    def test_presence_keeps_no_address_in_memory(self):
+        self.srv.move(headers={"X-Real-IP": "203.0.113.7"})
+        keys = list(self.srv.app.presence.last_seen["api"])
+        self.assertEqual(len(keys), 1, "control: the client was recorded")
+        self.assertNotIn(b"203.0.113.7", keys[0])
+        self.assertNotEqual(keys[0], "203.0.113.7")
+
     def test_clients_expire_after_the_window(self):
         self.srv.move()
         self.clock.now += 299
@@ -460,6 +471,171 @@ class ClientAddress(unittest.TestCase):
         self.assertEqual(self.address("127.0.0.1"), "127.0.0.1")
 
 
+# ---------------------------------------------------------------- move log
+
+GB_ADDRESS = "81.2.69.160"   # GB in the fixture CSV
+KZ_ADDRESS = "95.59.1.2"     # KZ in the fixture CSV
+
+class MoveLog(ServerTest):
+
+    def setUp(self):
+        self.geo_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.geo_tmp.cleanup)
+        geo = geoip.GeoIP.load(write_fixture(self.geo_tmp.name))
+        self.server_options = {"geo": geo, "stats_ttl": 0}
+        super().setUp()
+
+    def move_from(self, address, user_agent="curl/8.7.1", door=None):
+        headers = {"X-Real-IP": address, "User-Agent": user_agent}
+        if door:
+            headers["X-Door"] = door
+        status, data = self.srv.move(headers=headers)
+        self.assertEqual(status, 200)
+        return data
+
+    def test_each_move_is_logged_with_time_door_country_and_client_only(self):
+        self.move_from(GB_ADDRESS)
+        status, entry, _ = self.srv.request("GET", "/api/moves/1")
+        self.assertEqual(status, 200)
+        self.assertRegex(entry.pop("at"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertEqual(entry, {"move": 1, "disk": 1, "from": "A", "to": "B", "door": "api",
+                                 "country": "GB", "client": "curl/8.7"})
+
+    def test_the_live_move_event_carries_country_and_client(self):
+        sse = SSE(self.srv.port)
+        try:
+            sse.read_headers()
+            sse.next_event()
+            self.move_from(KZ_ADDRESS, "Mozilla/5.0 (X11) Gecko/20100101 Firefox/133.0", door="web")
+            event, data = sse.next_event()
+            self.assertEqual((event, data["door"], data["country"], data["client"]),
+                             ("move", "web", "KZ", "Firefox"))
+        finally:
+            sse.close()
+
+    def test_the_ip_address_never_reaches_the_database_file_or_the_log(self):
+        with self.assertLogs("hanoi", level="INFO") as logs:
+            for _ in range(3):
+                self.move_from(GB_ADDRESS)
+            self.srv.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                             {"Content-Type": "application/json", "X-Real-IP": GB_ADDRESS})
+        stored = b"".join(Path(self.srv.db + suffix).read_bytes()
+                          for suffix in ("", "-wal") if os.path.exists(self.srv.db + suffix))
+        self.assertIn(b"curl/8.7", stored, "control: the log rows are in these bytes")
+        self.assertNotIn(GB_ADDRESS.encode(), stored)
+        self.assertNotIn(GB_ADDRESS, "\n".join(logs.output))
+        self.assertNotIn("127.0.0.1", "\n".join(logs.output))
+
+    def test_a_move_not_made_yet_is_404_with_the_reason(self):
+        self.move_from(GB_ADDRESS)
+        cases = {"/api/moves/2": "Move 2 has not been made yet: the tower is at move 1.",
+                 "/api/moves/0": "There is no move 0: moves are numbered 1 to 18,446,744,073,709,551,615."}
+        for path, message in cases.items():
+            status, data, _ = self.srv.request("GET", path)
+            self.assertEqual((status, data), (404, {"error": "not_found", "message": message}), path)
+        self.assertEqual(self.srv.request("GET", "/api/moves/abc")[1]["error"], "not_found")
+
+    def test_pages_go_newest_first_and_next_before_walks_to_the_end(self):
+        for _ in range(5):
+            self.move_from(GB_ADDRESS)
+        moves = lambda q: self.srv.request("GET", "/api/moves" + q)[1]
+        first = moves("?limit=2")
+        self.assertEqual(([m["move"] for m in first["moves"]], first["next_before"]), ([5, 4], 4))
+        second = moves("?limit=2&before=4")
+        self.assertEqual(([m["move"] for m in second["moves"]], second["next_before"]), ([3, 2], 2))
+        last = moves("?limit=2&before=2")
+        self.assertEqual(([m["move"] for m in last["moves"]], last["next_before"]), ([1], None))
+        self.assertEqual(len(moves("")["moves"]), 5)
+
+    def test_moves_past_ten_sort_numerically_not_as_text(self):
+        for _ in range(12):
+            self.move_from(GB_ADDRESS)
+        page = self.srv.request("GET", "/api/moves?limit=3")[1]
+        self.assertEqual([m["move"] for m in page["moves"]], [12, 11, 10])
+
+    def test_bad_page_arguments_are_400(self):
+        for query, message in (("?limit=0", "\"limit\" must be a positive integer."),
+                               ("?limit=500", "\"limit\" must be between 1 and 200."),
+                               ("?before=soon", "\"before\" must be a positive integer.")):
+            status, data, _ = self.srv.request("GET", "/api/moves" + query)
+            self.assertEqual((status, data), (400, {"error": "bad_request", "message": message}), query)
+
+    def test_stats_aggregate_countries_and_clients(self):
+        self.move_from(GB_ADDRESS)
+        self.move_from(GB_ADDRESS, "python-requests/2.31.0")
+        self.move_from(KZ_ADDRESS)
+        self.move_from("10.0.0.1")  # private: no country
+        status, stats, _ = self.srv.request("GET", "/api/stats")
+        self.assertEqual((status, stats), (200, {
+            "countries": [{"country": "GB", "moves": 2}, {"country": "KZ", "moves": 1}],
+            "clients": [{"client": "curl/8.7", "moves": 3}, {"client": "python-requests/2.31", "moves": 1}],
+            "logged_moves": 4}))
+
+    def test_healthz_reports_geoip_loaded(self):
+        self.assertEqual(self.srv.request("GET", "/healthz")[1]["geoip"], True)
+
+
+class MoveLogBeforeLogging(ServerTest):
+    seed_move = 5
+
+    def test_a_move_made_before_the_log_existed_is_404_saying_so(self):
+        status, data, _ = self.srv.request("GET", "/api/moves/3")
+        self.assertEqual((status, data), (404, {
+            "error": "not_found",
+            "message": "Move 3 was made before the move log existed, so nobody knows who made it."}))
+
+
+class McpClients(MoveLog):
+    """MCP moves are attributed to the agent that declared itself in initialize."""
+
+    def mcp(self, method, params=None, headers=None):
+        msg = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        hdrs = {"Content-Type": "application/json", "X-Real-IP": GB_ADDRESS, "User-Agent": "node"}
+        hdrs.update(headers or {})
+        return self.srv.request("POST", "/mcp", json.dumps(msg), hdrs)
+
+    def initialize(self, client_info):
+        status, _, resp = self.mcp("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                  "clientInfo": client_info})
+        self.assertEqual(status, 200)
+        return resp.getheader("Mcp-Session-Id")
+
+    def test_initialize_issues_a_session_id_and_moves_carry_the_declared_client(self):
+        session = self.initialize({"name": "claude-code", "version": "2.0.1"})
+        self.mcp("tools/call", {"name": "make_move"}, {"Mcp-Session-Id": session})
+        entry = self.srv.request("GET", "/api/moves/1")[1]
+        self.assertEqual((entry["door"], entry["client"], entry["country"]), ("mcp", "claude-code/2.0.1", "GB"))
+
+    def test_without_a_session_id_the_user_agent_token_is_the_client(self):
+        self.mcp("tools/call", {"name": "make_move"})
+        self.assertEqual(self.srv.request("GET", "/api/moves/1")[1]["client"], "node")
+
+    def test_a_hostile_client_info_is_sanitised_before_it_is_published(self):
+        # 3,000 chars: the whole request body must stay under the 4 KiB limit
+        session = self.initialize({"name": "<script>alert(1)</script>\x00\x1b" + "A" * 3_000, "version": "1"})
+        self.mcp("tools/call", {"name": "make_move"}, {"Mcp-Session-Id": session})
+        client = self.srv.request("GET", "/api/moves/1")[1]["client"]
+        self.assertEqual(client, "scriptalert(1)/script" + "A" * 19)
+
+    def test_a_hostile_10_kb_user_agent_is_sanitised_before_it_is_published(self):
+        self.move_from(GB_ADDRESS, user_agent="<img src=x onerror=alert(1)>\x7f" + "B" * 10_000)
+        self.assertEqual(self.srv.request("GET", "/api/moves/1")[1]["client"], "img")
+
+    def test_log_tools_answer_who_recent_and_stats(self):
+        self.mcp("tools/call", {"name": "make_move"})
+        who = self.mcp("tools/call", {"name": "who_moved", "arguments": {"move": 1}})[1]["result"]
+        self.assertEqual((who["isError"], who["structuredContent"]["country"]), (False, "GB"))
+        missing = self.mcp("tools/call", {"name": "who_moved", "arguments": {"move": 9}})[1]["result"]
+        self.assertEqual((missing["isError"], missing["structuredContent"]["error"]), (True, "not_found"))
+        recent = self.mcp("tools/call", {"name": "recent_moves", "arguments": {"limit": 1}})[1]["result"]
+        self.assertEqual([m["move"] for m in recent["structuredContent"]["moves"]], [1])
+        bad = self.mcp("tools/call", {"name": "recent_moves", "arguments": {"limit": 999}})[1]["result"]
+        self.assertEqual(bad["structuredContent"], {"error": "bad_request",
+                                                    "message": "\"limit\" must be between 1 and 200."})
+        stats = self.mcp("tools/call", {"name": "move_stats"})[1]["result"]["structuredContent"]
+        self.assertEqual(stats["logged_moves"], 1)
+
+
 # ---------------------------------------------------------------- concurrency
 
 class Concurrency(ServerTest):
@@ -491,7 +667,9 @@ class Concurrency(ServerTest):
         self.assertEqual(self.srv.state()["move"], len(ok))
         conn = sqlite3.connect(self.srv.db)
         self.assertEqual(conn.execute("SELECT move, by_api FROM tower").fetchone(), (str(len(ok)), str(len(ok))))
+        logged = sorted(int(m) for (m,) in conn.execute("SELECT move FROM moves"))
         conn.close()
+        self.assertEqual(logged, sorted(ok), "every 200 move must have exactly one log row")
 
 
 # ---------------------------------------------------------------- persistence (real process)
@@ -578,7 +756,8 @@ class MCP(ServerTest):
     def test_ping_and_tools_list(self):
         self.assertEqual(self.rpc("ping"), (200, {"jsonrpc": "2.0", "id": 1, "result": {}}))
         status, data = self.rpc("tools/list", msg_id="a")
-        self.assertEqual([t["name"] for t in data["result"]["tools"]], ["get_tower", "make_move"])
+        self.assertEqual([t["name"] for t in data["result"]["tools"]],
+                         ["get_tower", "make_move", "who_moved", "recent_moves", "move_stats"])
         self.assertIn("no arguments", data["result"]["tools"][1]["description"])
 
     def test_get_tower_returns_state_as_structured_content_and_text(self):

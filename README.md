@@ -15,7 +15,16 @@ make check          # tests, then a real server process driven by curl
 
 Environment: `PORT` (3004), `BIND` (127.0.0.1), `HANOI_DB` (`./hanoi.db`),
 `HANOI_MAX_VIEWERS` (1000), `HANOI_ONLINE_WINDOW` (300 seconds: how long an API or MCP
-client counts as online after its last request).
+client counts as online after its last request), `HANOI_GEOIP_CSV` (path to the
+DB-IP country CSV, `.gz` or plain; unset or unreadable means every country is `null` and
+`/healthz` says `"geoip": false`).
+
+Country data for local runs (not committed; `make serve` picks up the newest file in `data/`):
+
+```sh
+mkdir -p data && curl -o data/dbip-country-lite-2026-12.csv.gz \
+  https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+```
 
 ## API
 
@@ -26,6 +35,9 @@ curl -X POST https://hanoi.keepanchored.com/api/move \
      -d '{"from":"A","to":"B","expect":1}'                     # name the move yourself
 curl -N https://hanoi.keepanchored.com/api/events             # live: state, move, viewers
 curl https://hanoi.keepanchored.com/api                       # self-description
+curl https://hanoi.keepanchored.com/api/moves/1               # who made move 1
+curl 'https://hanoi.keepanchored.com/api/moves?limit=50'      # the move log, newest first
+curl https://hanoi.keepanchored.com/api/stats                 # top countries and clients
 ```
 
 Refusals are JSON `{"error", "message", "state"}`: `bad_request` 400, `illegal` 422 (breaks
@@ -38,9 +50,22 @@ is not the next move number), `finished` 409.
 claude mcp add --transport http hanoi https://hanoi.keepanchored.com/mcp
 ```
 
-Streamable HTTP in JSON-response mode. Tools: `get_tower` (no arguments) and `make_move`
+Streamable HTTP in JSON-response mode. Tools: `get_tower` (no arguments), `make_move`
 (`{from?, to?, expect?}`, same rules as `POST /api/move`; refusals come back as tool
-results with `isError: true`).
+results with `isError: true`), `who_moved {move}`, `recent_moves {before?, limit?}`
+and `move_stats`.
+
+## Privacy
+
+Every move is logged publicly with its time, door, country and client — nothing that
+identifies a person, and no per-visitor history. **IP addresses are never stored**: not in
+the database, not in the application log. The address of a request is used for a country
+lookup and the 5-minute "online" count (kept in memory only, pruned as it expires), then
+dropped. The client name is what the client declares (MCP `clientInfo`, or a short token
+from `User-Agent`), cut to 40 printable ASCII characters with markup characters removed.
+There are no free-text names. nginx access logs are outside this application.
+
+IP geolocation by [DB-IP](https://db-ip.com) (IP to Country Lite, CC BY 4.0).
 
 ## Design decisions
 
@@ -62,11 +87,23 @@ results with `isError: true`).
   instead of the backlog. Viewer sockets use a small kernel send buffer so a stalled
   viewer's backlog lands in that bounded queue rather than piling up in the kernel.
 - **Standard library only.** `http.server`, `sqlite3`, `threading`: nothing to install,
-  nothing to update, one file to deploy next to `public/index.html`.
+  nothing to update; four Python files to deploy next to `public/`.
 - **Who is online is memory, not data.** `online.api` / `online.mcp` count distinct client
   addresses seen in the last 5 minutes (nginx's `X-Real-IP`, trusted only from a loopback
-  peer). The addresses live in a dict that is pruned on every read and never written to
-  disk or logged as a list; a restart resets the counts to zero.
+  peer). They live in a dict that is pruned on every read and never written to disk or
+  logged; a restart resets the counts to zero.
+- **The log row commits with the counter.** One transaction updates the counter and inserts
+  the move's row, so there is never a move without its log entry or the other way round.
+  The key is the move number as 20-digit zero-padded TEXT: it passes 2^63 like the counter,
+  and padding makes text order numeric order. Paging walks the primary key; indexes on
+  `country` and `client` keep the stats on index-only plans. Stats are cached for 5 s
+  (77 ms over 1M synthetic rows).
+- **GeoIP without dependencies.** The DB-IP CSV loads into sorted arrays (IPv4 in
+  `array('I')`, IPv6 as Python ints), one `bisect` per lookup: ~1 s to load the 711k-range
+  file, ~80 MB server RSS, ~2.5 µs per lookup.
+- **MCP sessions carry the client name.** `initialize` returns an `Mcp-Session-Id` whose
+  second half is the declared client name, so the server keeps no session table and a
+  restart forgets nothing. A forged id gains nothing a forged `clientInfo` would not.
 - **MCP Origin check.** A request with an `Origin` other than the public site or localhost
   gets 403 (the MCP spec's DNS-rebinding guidance).
 

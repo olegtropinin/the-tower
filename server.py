@@ -4,6 +4,10 @@ Python 3 standard library only. One process, one lock around read-check-write,
 SQLite commit before any broadcast or response. See SPEC.md for the contract.
 """
 
+import contextlib
+import datetime
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -19,6 +23,8 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import geoip
+import movelog
 import tower
 
 log = logging.getLogger("hanoi")
@@ -74,7 +80,7 @@ def origin_allowed(origin):
 # ---------------------------------------------------------------- persistence
 
 class Store:
-    """One SQLite row. Every column is decimal TEXT: n and the counters can pass 2^63."""
+    """The counter row (decimal TEXT: n and the counters can pass 2^63) and the move log."""
 
     def __init__(self, path):
         self.path = str(path)
@@ -85,29 +91,40 @@ class Store:
             "CREATE TABLE IF NOT EXISTS tower (id INTEGER PRIMARY KEY CHECK (id = 1),"
             " move TEXT NOT NULL, by_web TEXT NOT NULL, by_api TEXT NOT NULL, by_mcp TEXT NOT NULL)")
         self.conn.execute("INSERT OR IGNORE INTO tower VALUES (1, '0', '0', '0', '0')")
+        for statement in movelog.SCHEMA:
+            self.conn.execute(statement)
         self.conn.commit()
 
     def load(self):
         row = self.conn.execute("SELECT move, by_web, by_api, by_mcp FROM tower WHERE id = 1").fetchone()
         return int(row[0]), dict(zip(DOORS, (int(v) for v in row[1:])))
 
-    def save(self, n, by_door):
+    def save(self, n, by_door, log_entry=None):
+        """Counter update and move-log row in one transaction: both land or neither does."""
         try:
             self.conn.execute("UPDATE tower SET move = ?, by_web = ?, by_api = ?, by_mcp = ? WHERE id = 1",
                               (str(n), *(str(by_door[d]) for d in DOORS)))
+            if log_entry is not None:
+                movelog.insert(self.conn, n, *log_entry)
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
 
-    def read_move_fresh(self):
-        """A real read through a new read-only connection, for /healthz."""
+    @contextlib.contextmanager
+    def reader(self):
+        """A fresh read-only connection: WAL readers never wait for, or see half of, a move."""
         uri = "file:" + urllib.parse.quote(os.path.abspath(self.path)) + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=2)
         try:
-            return int(conn.execute("SELECT move FROM tower WHERE id = 1").fetchone()[0])
+            yield conn
         finally:
             conn.close()
+
+    def read_move_fresh(self):
+        """A real read through a new read-only connection, for /healthz."""
+        with self.reader() as conn:
+            return int(conn.execute("SELECT move FROM tower WHERE id = 1").fetchone()[0])
 
     def close(self):
         self.conn.close()
@@ -146,10 +163,11 @@ class Viewer:
 
 
 class Presence:
-    """Distinct client addresses per door seen within the last `window` seconds.
+    """Distinct clients per door seen within the last `window` seconds.
 
-    In memory only: never persisted, never logged as a list. Expired entries are dropped
-    on every count, so the dict holds at most the clients of one window.
+    A client is a keyed hash of its address under a random per-process key that is never
+    configurable, exposed or stored, so not even memory holds an address. In memory only;
+    expired entries are dropped on every count, so the dict holds one window of clients.
     """
 
     def __init__(self, window, clock=time.monotonic):
@@ -157,10 +175,12 @@ class Presence:
         self.clock = clock
         self.lock = threading.Lock()
         self.last_seen = {"api": {}, "mcp": {}}
+        self._key = os.urandom(32)
 
     def seen(self, door, address):
+        client = hmac.new(self._key, address.encode(), hashlib.sha256).digest()
         with self.lock:
-            self.last_seen[door][address] = self.clock()
+            self.last_seen[door][client] = self.clock()
 
     def counts(self):
         cutoff = self.clock() - self.window
@@ -172,8 +192,12 @@ class Presence:
 
 
 class Tower:
-    def __init__(self, store, max_viewers=1000, online_window=300.0, clock=time.monotonic):
+    def __init__(self, store, max_viewers=1000, online_window=300.0, clock=time.monotonic,
+                 geo=None, stats_ttl=5.0):
         self.store = store
+        self.geo = geo or geoip.GeoIP()
+        self.stats_ttl = stats_ttl
+        self._stats_cache = (float("-inf"), None)
         self.max_viewers = max_viewers
         self.lock = threading.Lock()          # serialises every move
         self.viewers_lock = threading.Lock()
@@ -203,7 +227,11 @@ class Tower:
             "online": self.online(),
         }
 
-    def move(self, src, dst, expect, door):
+    def who(self, address, client):
+        """Country and client for one request. The address goes no further."""
+        return {"country": self.geo.country(address), "client": client}
+
+    def move(self, src, dst, expect, door, who):
         """Returns (http_status, payload)."""
         with self.lock:
             n, by_door = self._snap
@@ -212,12 +240,42 @@ class Tower:
                 return ERROR_STATUS[result.code], {
                     "error": result.code, "message": result.message, "state": self.state()}
             new_by_door = dict(by_door, **{door: by_door[door] + 1})
-            self.store.save(result.move, new_by_door)   # commit first ...
+            at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+            self.store.save(result.move, new_by_door, (at.replace("+00:00", "Z"), door, who))  # commit first ...
             self._snap = (result.move, new_by_door)
             snap = self._snap
             moved = result.as_dict()
-            self._publish("move", dict(moved, door=door, viewers=len(self.viewers)))  # ... then broadcast, in order
+            self._publish("move", dict(moved, door=door, viewers=len(self.viewers), **who))  # ... then broadcast
         return 200, {"moved": moved, "state": self.state(snap)}
+
+    def moved_by(self, n):
+        """The log entry of move n. Returns (http_status, payload)."""
+        current = self._snap[0]
+        with self.store.reader() as conn:
+            entry = movelog.get(conn, n) if 1 <= n <= tower.total_moves() else None
+        if entry:
+            return 200, entry
+        if not 1 <= n <= tower.total_moves():
+            message = f"There is no move {n:,}: moves are numbered 1 to {tower.total_moves():,}."
+        elif n > current:
+            message = f"Move {n:,} has not been made yet: the tower is at move {current:,}."
+        else:
+            message = f"Move {n:,} was made before the move log existed, so nobody knows who made it."
+        return 404, {"error": "not_found", "message": message}
+
+    def recent(self, before, limit):
+        with self.store.reader() as conn:
+            return movelog.page(conn, before, limit)
+
+    def stats(self):
+        """SQL aggregates, cached for `stats_ttl` s so a busy page cannot turn them into a scan loop."""
+        computed_at, cached = self._stats_cache
+        if cached is not None and time.monotonic() - computed_at < self.stats_ttl:
+            return cached
+        with self.store.reader() as conn:
+            fresh = movelog.stats(conn)
+        self._stats_cache = (time.monotonic(), fresh)
+        return fresh
 
     def add_viewer(self):
         with self.viewers_lock:
@@ -291,6 +349,37 @@ TOOLS = [
         "annotations": {"title": "Make the next move", "readOnlyHint": False, "destructiveHint": False,
                         "idempotentHint": False, "openWorldHint": False},
     },
+    {
+        "name": "who_moved",
+        "description": (
+            "Who made move number `move` of the shared tower: when, through which door (web, api, mcp), "
+            "from which country and with which client. IP addresses are never stored. Moves made "
+            "before the log existed have no entry."),
+        "inputSchema": {"type": "object", "properties": {"move": {"type": "integer", "minimum": 1}},
+                        "required": ["move"], "additionalProperties": False},
+        "annotations": {"title": "Who made a move", "readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "recent_moves",
+        "description": (
+            "The move log, newest first: up to `limit` (1-200, default 50) moves before move `before`. "
+            "Page with next_before."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before": {"type": "integer", "minimum": 1},
+                "limit": {"type": "integer", "minimum": 1, "maximum": movelog.MAX_LIMIT},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Recent moves", "readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "move_stats",
+        "description": "Who moves the tower: top countries, top clients, logged moves.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"title": "Move statistics", "readOnlyHint": True, "openWorldHint": False},
+    },
 ]
 
 MCP_INSTRUCTIONS = (
@@ -302,7 +391,23 @@ def _tool_result(obj, is_error=False):
     return {"content": [{"type": "text", "text": json.dumps(obj)}], "structuredContent": obj, "isError": is_error}
 
 
-def mcp_dispatch(app, method, params):
+def _log_tool(app, name, args):
+    if name == "move_stats":
+        return _tool_result(app.stats())
+    try:
+        if name == "who_moved":
+            n = args.get("move")
+            if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+                raise ValueError("\"move\" must be a positive integer.")
+            status, payload = app.moved_by(n)
+            return _tool_result(payload, status != 200)
+        before, limit = movelog.parse_page_args(args.get("before"), args.get("limit"))
+    except ValueError as e:
+        return _tool_result({"error": "bad_request", "message": str(e)}, True)
+    return _tool_result(app.recent(before, limit))
+
+
+def mcp_dispatch(app, method, params, who):
     """Returns ("result", value) or ("error", (code, message))."""
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -325,8 +430,10 @@ def mcp_dispatch(app, method, params):
                 src, dst, expect = parse_move_args(args)
             except BadRequest as e:
                 return "result", _tool_result({"error": "bad_request", "message": str(e)}, True)
-            status, payload = app.move(src, dst, expect, "mcp")
+            status, payload = app.move(src, dst, expect, "mcp", who)
             return "result", _tool_result(payload, status != 200)
+        if name in ("who_moved", "recent_moves", "move_stats"):
+            return "result", _log_tool(app, name, args if isinstance(args, dict) else {})
         return "error", (-32602, f"Unknown tool: {name!r}")
     return "error", (-32601, f"Method not found: {method!r}")
 
@@ -345,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- plumbing
 
     def log_message(self, fmt, *args):
-        log.info("%s %s", self.address_string(), fmt % args)
+        log.info("%s", fmt % args)  # never the client address: see SPEC "Move log"
 
     def send_error(self, code, message=None, explain=None):
         """JSON instead of the stdlib HTML error page (malformed requests, etc.)."""
@@ -415,8 +522,11 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/api/moves/"):
+            return self._route({path: lambda: self._get_moved_by(path[len("/api/moves/"):])})
         self._route({"/api/state": self._get_state, "/api/events": self._events, "/api": self._describe,
-                     "/healthz": self._healthz})
+                     "/healthz": self._healthz, "/api/moves": self._get_moves, "/api/stats": self._get_stats})
 
     def do_HEAD(self):
         self._route({"/api/state": self._get_state, "/api": self._describe, "/healthz": self._healthz})
@@ -463,6 +573,10 @@ class Handler(BaseHTTPRequestHandler):
             return real_ip[:64]
         return peer
 
+    def _who(self, client=None):
+        return self.app.who(self.client_address_for_presence(),
+                            client or movelog.client_from_user_agent(self.headers.get("User-Agent")))
+
     def _is_web(self):
         return self.headers.get("X-Door", "").strip().lower() == "web"
 
@@ -483,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log.error("healthz: database unreadable: %s", e)
             return self._json(503, {"ok": False, "message": "Database unreadable."})
-        self._json(200, {"ok": True, "move": n})
+        self._json(200, {"ok": True, "move": n, "geoip": self.app.geo.loaded})
 
     def _post_move(self):
         self._note_api_client()
@@ -497,8 +611,26 @@ class Handler(BaseHTTPRequestHandler):
         except BadRequest as e:
             return self._json(400, {"error": "bad_request", "message": str(e)})
         door = "web" if self._is_web() else "api"
-        status, payload = self.app.move(src, dst, expect, door)
+        status, payload = self.app.move(src, dst, expect, door, self._who())
         self._json(status, payload)
+
+    def _get_moved_by(self, raw):
+        if not (raw.isascii() and raw.isdigit()) or len(raw) > 25:
+            return self._not_found()
+        status, payload = self.app.moved_by(int(raw))
+        self._json(status, payload)
+
+    def _get_moves(self):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        first = {k: v[0] for k, v in query.items()}
+        try:
+            before, limit = movelog.parse_page_args(first.get("before"), first.get("limit"))
+        except ValueError as e:
+            return self._json(400, {"error": "bad_request", "message": str(e)})
+        self._json(200, self.app.recent(before, limit))
+
+    def _get_stats(self):
+        self._json(200, self.app.stats())
 
     # -- SSE
 
@@ -576,6 +708,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and not origin_allowed(origin):
             return self._json(403, {"error": "forbidden_origin", "message": "Origin not allowed."})
         self.app.presence.seen("mcp", self.client_address_for_presence())
+        who = self._who(movelog.client_from_session_id(self.headers.get("Mcp-Session-Id")))
         version = self.headers.get("MCP-Protocol-Version")
         if version is not None and version not in MCP_VERSIONS:
             return self._rpc_error(400, None, -32600, f"Unsupported MCP-Protocol-Version: {version}")
@@ -603,16 +736,21 @@ class Handler(BaseHTTPRequestHandler):
         msg_id = msg["id"]
         if isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)):
             return self._rpc_error(400, None, -32600, "id must be a string or an integer.")
-        kind, value = mcp_dispatch(self.app, method, params)
+        kind, value = mcp_dispatch(self.app, method, params, who)
         if kind == "error":
             return self._rpc_error(200, msg_id, *value)
-        self._json(200, {"jsonrpc": "2.0", "id": msg_id, "result": value})
+        headers = []
+        if method == "initialize":
+            client = movelog.client_from_client_info(params.get("clientInfo"))
+            headers.append(("Mcp-Session-Id", movelog.new_session_id(client)))
+        self._json(200, {"jsonrpc": "2.0", "id": msg_id, "result": value}, headers)
 
     def _rpc_error(self, status, msg_id, code, message):
         self._json(status, {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
 
 
 KNOWN_PATHS = {"/api/state": "GET, HEAD", "/api/events": "GET", "/api": "GET, HEAD",
+               "/api/moves": "GET", "/api/stats": "GET",
                "/healthz": "GET, HEAD", "/api/move": "POST", "/mcp": "POST"}
 
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -627,7 +765,10 @@ API_DESCRIPTION = {
         "GET /api/state": "The state object.",
         "POST /api/move": "Body optional: {\"from\":\"A\",\"to\":\"C\",\"expect\":12346}. Empty body makes the next move.",
         "GET /api/events": "Server-Sent Events: state, move, viewers; ': ping' every 15 s.",
-        "GET /healthz": "{\"ok\":true,\"move\":n} after a real database read.",
+        "GET /healthz": "{\"ok\":true,\"move\":n,\"geoip\":bool} after a real database read.",
+        "GET /api/moves/{n}": "Who made move n: at, door, country, client. No IP addresses are stored.",
+        "GET /api/moves?before=n&limit=50": "The move log, newest first; page with next_before.",
+        "GET /api/stats": "Top countries and clients, logged moves.",
     },
     "errors": {"bad_request": 400, "illegal": 422, "not_next": 409, "stale": 409, "finished": 409},
     "mcp": {"url": PUBLIC_ORIGIN + "/mcp", "transport": "streamable-http",
@@ -651,8 +792,9 @@ class TowerServer(ThreadingHTTPServer):
 
 
 def make_server(host, port, db_path, max_viewers=1000, public_dir=None,
-                online_window=300.0, online_tick=10.0, clock=time.monotonic):
-    app = Tower(Store(db_path), max_viewers, online_window, clock)
+                online_window=300.0, online_tick=10.0, clock=time.monotonic,
+                geo=None, stats_ttl=5.0):
+    app = Tower(Store(db_path), max_viewers, online_window, clock, geo, stats_ttl)
     httpd = TowerServer((host, port), app, public_dir or Path(__file__).resolve().parent / "public")
     threading.Thread(target=app.run_online_ticker, args=(online_tick,), daemon=True, name="online").start()
     return httpd
@@ -666,6 +808,21 @@ def _env_int(name, default):
         sys.exit(f"{name} must be an integer, got {raw!r}")
 
 
+def _load_geoip(path):
+    if not path:
+        log.warning("HANOI_GEOIP_CSV is not set: every country will be null")
+        return geoip.GeoIP()
+    started = time.monotonic()
+    try:
+        geo = geoip.GeoIP.load(path)
+    except (OSError, ValueError, EOFError) as e:
+        log.error("GeoIP file unusable, every country will be null: %s", e)
+        return geoip.GeoIP()
+    log.info("GeoIP: %d IPv4 + %d IPv6 ranges from %s in %.1f s",
+             len(geo.v4), len(geo.v6), path, time.monotonic() - started)
+    return geo
+
+
 def _stop(signum, frame):
     raise KeyboardInterrupt  # unwinds serve_forever in the main thread; every move is already committed
 
@@ -676,7 +833,8 @@ def main():
     port = _env_int("PORT", 3004)
     db = os.environ.get("HANOI_DB", "./hanoi.db")
     server = make_server(host, port, db, _env_int("HANOI_MAX_VIEWERS", 1000),
-                         online_window=_env_int("HANOI_ONLINE_WINDOW", 300))
+                         online_window=_env_int("HANOI_ONLINE_WINDOW", 300),
+                         geo=_load_geoip(os.environ.get("HANOI_GEOIP_CSV")))
     signal.signal(signal.SIGTERM, _stop)
     log.info("The Tower on http://%s:%d (db %s, move %d)", host, server.server_address[1], db,
              server.app.state()["move"])

@@ -10,7 +10,10 @@ BASE="http://127.0.0.1:$PORT"
 FAILS=0
 PASSES=0
 
-PORT=$PORT BIND=127.0.0.1 HANOI_DB="$TMP/hanoi.db" python3 server.py >"$TMP/server.log" 2>&1 &
+# a tiny GeoIP file so country lookups are deterministic (the real DB-IP file is not required)
+printf '0.0.0.0,0.255.255.255,ZZ\n81.2.69.0,81.2.69.255,GB\n' >"$TMP/geo.csv"
+PORT=$PORT BIND=127.0.0.1 HANOI_DB="$TMP/hanoi.db" HANOI_GEOIP_CSV="$TMP/geo.csv" \
+  python3 server.py >"$TMP/server.log" 2>&1 &
 SERVER=$!
 cleanup() { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -93,7 +96,7 @@ expect "initialize is 200" \
 expect "  ... negotiates 2025-06-18"    "$(json $TMP/body 'j["result"]["protocolVersion"]')" 2025-06-18
 expect "initialized notification 202"   "$(mcp '{"jsonrpc":"2.0","method":"notifications/initialized"}')" 202
 expect "tools/list is 200"              "$(mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')" 200
-expect "  ... lists both tools"         "$(json $TMP/body '[t["name"] for t in j["result"]["tools"]]')" "['get_tower', 'make_move']"
+expect "  ... lists all five tools"         "$(json $TMP/body '[t["name"] for t in j["result"]["tools"]]')" "['get_tower', 'make_move', 'who_moved', 'recent_moves', 'move_stats']"
 mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_tower","arguments":{}}}' >/dev/null
 expect "get_tower returns the state"    "$(json $TMP/body 'j["result"]["isError"], j["result"]["structuredContent"]["move"]')" "(False, 3)"
 mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"make_move","arguments":{}}}' >/dev/null
@@ -118,6 +121,31 @@ expect "online.api counts this curl"    "$(req GET /api/state >/dev/null; json $
 expect "online.mcp counts this client"  "$(req GET /api/state -H 'X-Door: web' >/dev/null; json $TMP/body 'j["online"]["mcp"]')" 1
 expect "healthz reads move 4 from DB"   "$(req GET /healthz >/dev/null; json $TMP/body 'j["move"]')" 4
 expect "no traceback in any response"   "$(grep -c Traceback "$TMP/body")" 0
+
+echo "== move log"
+GB=81.2.69.160
+expect "healthz says geoip loaded"      "$(req GET /healthz >/dev/null; json $TMP/body 'j["geoip"]')" True
+curl -sN --max-time 2 "$BASE/api/events" >"$TMP/sse2" &
+CURL=$!
+sleep 0.5
+expect "move via nginx-style X-Real-IP" "$(req POST /api/move -H "X-Real-IP: $GB" -A 'curl/8.7.1')" 200
+wait "$CURL"
+expect "who made move 5"                "$(req GET /api/moves/5 >/dev/null; json $TMP/body 'j["door"], j["country"], j["client"]')" "('api', 'GB', 'curl/8.7')"
+expect "  ... and nothing else"         "$(json $TMP/body 'sorted(j)')" "['at', 'client', 'country', 'disk', 'door', 'from', 'move', 'to']"
+expect "SSE move carries country"       "$(grep -A1 '^event: move' "$TMP/sse2" | grep -c '"country":"GB"')" 1
+expect "move 6 not made yet is 404"     "$(req GET /api/moves/6)" 404
+expect "newest-first page of 2"         "$(req GET '/api/moves?limit=2' >/dev/null; json $TMP/body '[m["move"] for m in j["moves"]], j["next_before"]')" "([5, 4], 4)"
+expect "limit over 200 is 400"          "$(req GET '/api/moves?limit=201')" 400
+expect "stats count logged moves"       "$(req GET /api/stats >/dev/null; json $TMP/body 'j["logged_moves"], j["countries"]')" "(5, [{'country': 'GB', 'moves': 1}])"
+INIT='{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check-agent","version":"1.0"}}}'
+SESSION=$(curl -s -D - -o /dev/null -H 'Content-Type: application/json' -d "$INIT" "$BASE/mcp" | tr -d '\r' | awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}')
+expect "initialize issues a session id" "$([ -n "$SESSION" ] && echo yes)" yes
+mcp '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"make_move"}}' -H "Mcp-Session-Id: $SESSION" >/dev/null
+mcp '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"who_moved","arguments":{"move":6}}}' >/dev/null
+expect "who_moved names the MCP client" "$(json $TMP/body 'j["result"]["structuredContent"]["client"]')" check-agent/1.0
+expect "control: grep sees DB contents" "$(cat "$TMP"/hanoi.db* | grep -c 'curl/8.7' | tr -d ' ' | sed 's/^[1-9][0-9]*$/found/')" found
+expect "IP address not in the DB files" "$(cat "$TMP"/hanoi.db* | grep -c "$GB")" 0
+expect "IP address not in the app log"  "$(grep -c "$GB" "$TMP/server.log")" 0
 expect "server log has no traceback"    "$(grep -c Traceback "$TMP/server.log")" 0
 
 echo

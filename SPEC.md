@@ -130,6 +130,47 @@ Tools:
 Tool descriptions must tell an agent the rules plainly: one shared tower, only the
 legend's next move is accepted, call `make_move` with no args to make it.
 
+## Move log: who moved, from where
+
+Every successful move is logged, and the log is public. "Who" without accounts means:
+
+| Field | Value | Why |
+|---|---|---|
+| `move` | move number | the key; disk/from/to are derived from it, never stored |
+| `at` | UTC ISO-8601 time | |
+| `door` | `web` / `api` / `mcp` | |
+| `country` | ISO 3166-1 alpha-2 (`KZ`), or `null` when unknown | from the client address via DB-IP Lite |
+| `client` | MCP `clientInfo.name` + version from `initialize` when known (per MCP session), else a short product token from `User-Agent` (`curl/8.7`, `Chrome`, `Safari`, `python-requests`), max 40 chars, printable ASCII only | tells humans from agents and which agent |
+
+- **The IP address is never stored** (not in the DB, not in app logs). nginx access logs are
+  out of scope.
+- Cut on product grounds: per-visitor tags and per-visitor history (nobody needs "this
+  visitor's moves" yet, and it is the most privacy-sensitive part), free-text nicknames (a
+  public feed with free text needs moderation first). What stays serves two mechanics: the
+  country leaderboard (countries competing is what drives a shared clicker) and a live feed
+  that makes the tower feel inhabited.
+- The move row is inserted **in the same transaction** as the counter update.
+- Country lookup: stdlib only. Load the DB-IP "IP to Country Lite" CSV (`HANOI_GEOIP_CSV`,
+  gz or plain; ranges `start,end,cc` for IPv4 and IPv6) into sorted int arrays at start,
+  merge adjacent same-country ranges, look up with `bisect`. Missing/unreadable file →
+  country `null` for all and `/healthz` reports `"geoip": false` (it does not fail; it is loud).
+  Private/loopback addresses → `null`. Attribution "IP geolocation by DB-IP" (CC BY 4.0)
+  with a link to https://db-ip.com on the page and in the README.
+
+API:
+- `GET /api/moves/{n}` → `200 {"move","disk","from","to","at","door","country","client"}`;
+  `404 not_found` if move `n` was not made yet or predates the log (moves made before logging
+  existed have no row: say so in the message).
+- `GET /api/moves?before=n&limit=50` → newest first, `limit` 1..200, `{"moves":[...],"next_before":n|null}`.
+- `GET /api/stats` → `{"countries":[{"country","moves"}...] (top 50), "clients":[...top 20],
+  "logged_moves": n}`. Aggregates come from SQL, indexed.
+- SSE `move` event gains `country` and `client`.
+
+MCP tools: `who_moved {move}`, `recent_moves {before?, limit?}`, `move_stats {}`.
+
+Web: a live "recent moves" feed (flag emoji from the country code, door, client, time ago), a "who made move #…" lookup box, top countries list, and one line of plain
+privacy copy: what is logged and that IP addresses are not stored.
+
 ## Persistence and concurrency
 
 - SQLite (stdlib), WAL, one row: `move TEXT`, `by_web`, `by_api`, `by_mcp`. Path from
