@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import geoip
+import live
 import movelog
 import server
 import tower
@@ -265,6 +266,17 @@ class SSE:
             if "event" in fields:
                 return fields["event"], json.loads(fields["data"])
 
+    def next_matching(self, predicate, timeout=5):
+        """Skip events (e.g. viewer-count updates) until one satisfies predicate(event, data)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            event, data = self.next_event(max(0.01, deadline - time.monotonic()))
+            if predicate(event, data):
+                return event, data
+
+    def next_move(self, timeout=5):
+        return self.next_matching(lambda event, _: event == "move", timeout)
+
     def close(self):
         self.sock.close()
 
@@ -291,11 +303,11 @@ class Events(ServerTest):
             event, state = sse.next_event()
             self.assertEqual((event, state["move"], state["viewers"]), ("state", 0, 1))
             self.srv.move()
-            self.assertEqual(sse.next_event(), ("move", {"move": 1, "disk": 1, "from": "A", "to": "B",
+            self.assertEqual(sse.next_move(), ("move", {"move": 1, "disk": 1, "from": "A", "to": "B",
                                                          "door": "api", "viewers": 1, "country": None,
                                                          "client": None}))
             self.srv.move(headers={"X-Door": "web"})
-            self.assertEqual(sse.next_event()[1]["door"], "web")
+            self.assertEqual(sse.next_move()[1]["door"], "web")
         finally:
             sse.close()
 
@@ -326,9 +338,7 @@ class Events(ServerTest):
 class Heartbeat(ServerTest):
 
     def test_an_idle_stream_gets_a_ping_comment_so_proxies_keep_it_open(self):
-        original = server.HEARTBEAT_SECONDS
-        server.HEARTBEAT_SECONDS = 0.2  # 15 s in production; the loop reads the constant each pass
-        self.addCleanup(setattr, server, "HEARTBEAT_SECONDS", original)
+        self.srv.app.fanout.heartbeat = 0.2  # 15 s in production
         sse = SSE(self.srv.port)
         try:
             sse.read_headers()
@@ -361,23 +371,50 @@ class SlowViewer(ServerTest):
         self.assertLess(len(seen), 600)
 
 
-class Coalescing(unittest.TestCase):
-    """Prevents: a slow viewer's queue growing without bound during a burst."""
+class Frames(unittest.TestCase):
+    """The broadcaster serialises once per tick. Prevents: per-viewer work on the mover's path."""
 
-    def test_more_than_20_pending_events_collapse_into_one_snapshot_flag(self):
-        viewer = server.Viewer()
-        for i in range(25):
-            viewer.push("move", {"move": i + 1})
-        events, behind = viewer.take(timeout=0)
-        self.assertEqual((events, behind), ([], True))
-        self.assertEqual(viewer.take(timeout=0), ([], False))
+    def setUp(self):
+        self.online = {"web": 3, "api": 0, "mcp": 0}
+        self.b = live.Broadcaster((0, {}), lambda snap: {"move": snap[0]}, lambda: dict(self.online))
+        self.b.tick()  # first tick publishes the initial online counts
 
-    def test_up_to_20_pending_events_are_delivered_in_order(self):
-        viewer = server.Viewer()
-        for i in range(20):
-            viewer.push("move", {"move": i + 1})
-        events, behind = viewer.take(timeout=0)
-        self.assertEqual(([e[1]["move"] for e in events], behind), (list(range(1, 21)), False))
+    def publish(self, count):
+        for n in range(1, count + 1):
+            self.b.publish_move((n, {}), {"move": n})
+
+    def test_nothing_changed_means_no_new_frame(self):
+        gen = self.b.current().gen
+        self.assertFalse(self.b.tick())
+        self.assertEqual(self.b.current().gen, gen)
+
+    def test_up_to_20_new_moves_become_one_frame_of_move_events_in_order(self):
+        self.publish(20)
+        self.assertTrue(self.b.tick())
+        data = self.b.current().data
+        self.assertEqual(data.count(b"event: move"), 20)
+        self.assertLess(data.index(b'"move":1,'), data.index(b'"move":20,'))
+        self.assertIn(b'"viewers":3', data)
+
+    def test_more_than_20_new_moves_become_one_state_snapshot(self):
+        self.publish(25)
+        self.b.tick()
+        self.assertEqual(self.b.current().data, b'event: state\ndata: {"move":25}\n\n')
+
+    def test_an_online_change_alone_becomes_a_viewers_event(self):
+        self.online["api"] = 1
+        self.b.tick()
+        self.assertEqual(self.b.current().data,
+                         b'event: viewers\ndata: {"viewers":3,"online":{"web":3,"api":1,"mcp":0}}\n\n')
+
+    def test_a_frames_snapshot_is_its_own_state_rendered_once(self):
+        calls = []
+        b = live.Broadcaster((0, {}), lambda snap: calls.append(snap) or {"move": snap[0]}, lambda: self.online)
+        b.publish_move((7, {}), {"move": 7})
+        b.tick()
+        frame = b.current()
+        self.assertEqual(frame.snapshot(), frame.snapshot())
+        self.assertEqual(calls, [(7, {})])
 
 
 # ---------------------------------------------------------------- who is online
@@ -436,8 +473,8 @@ class Online(ServerTest):
         self.clock.now += 299
         self.assertEqual(self.online()["api"], 1)
         self.clock.now += 2
-        self.assertEqual(self.online()["api"], 0)
-        self.assertEqual(self.srv.app.presence.last_seen["api"], {}, "expired addresses must be dropped")
+        self.assertTrue(wait_for(lambda: self.online()["api"] == 0), "expired client still counted")
+        self.assertEqual(self.srv.app.presence.last_seen["api"], {}, "expired clients must be dropped")
 
     def test_the_ticker_broadcasts_when_presence_appears_and_expires(self):
         sse = SSE(self.srv.port)
@@ -445,10 +482,12 @@ class Online(ServerTest):
             sse.read_headers()
             sse.next_event()
             self.srv.move()
-            self.assertEqual(sse.next_event()[0], "move")
-            self.assertEqual(sse.next_event(), ("viewers", {"viewers": 1, "online": {"web": 1, "api": 1, "mcp": 0}}))
+            self.assertEqual(sse.next_move()[1]["move"], 1)
+            viewers = lambda event, data: event == "viewers"
+            self.assertEqual(sse.next_matching(lambda e, d: viewers(e, d) and d["online"]["api"] == 1),
+                             ("viewers", {"viewers": 1, "online": {"web": 1, "api": 1, "mcp": 0}}))
             self.clock.now += 301
-            self.assertEqual(sse.next_event(), ("viewers", {"viewers": 1, "online": {"web": 1, "api": 0, "mcp": 0}}))
+            self.assertEqual(sse.next_matching(viewers), ("viewers", {"viewers": 1, "online": {"web": 1, "api": 0, "mcp": 0}}))
         finally:
             sse.close()
 
@@ -680,10 +719,11 @@ def free_port():
         return s.getsockname()[1]
 
 
-class Persistence(unittest.TestCase):
+class ServerProcess:
+    """Mixin: run server.py as a real process (for restarts and signals)."""
 
-    def start(self, db, port):
-        env = dict(os.environ, PORT=str(port), BIND="127.0.0.1", HANOI_DB=db)
+    def start(self, db, port, **extra_env):
+        env = dict(os.environ, PORT=str(port), BIND="127.0.0.1", HANOI_DB=db, **extra_env)
         proc = subprocess.Popen([sys.executable, str(HERE / "server.py")], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
@@ -707,6 +747,10 @@ class Persistence(unittest.TestCase):
             return json.loads(conn.getresponse().read())
         finally:
             conn.close()
+
+
+
+class Persistence(ServerProcess, unittest.TestCase):
 
     def test_state_and_door_counts_survive_a_restart_on_the_same_db(self):
         with tempfile.TemporaryDirectory() as tmp:

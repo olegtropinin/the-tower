@@ -5,7 +5,7 @@ GEOIP_CSV ?= $(lastword $(sort $(wildcard data/dbip-country-lite-*.csv*)))
 .PHONY: test check serve
 
 test:  ## unit + integration tests (real sockets, temp DBs)
-	$(PYTHON) -m unittest -v test_tower test_movelog test_server
+	$(PYTHON) -m unittest -v test_tower test_movelog test_server test_robustness
 
 check: test  ## black-box: real server process driven by curl
 	./check.sh

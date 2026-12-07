@@ -6,12 +6,10 @@ SQLite commit before any broadcast or response. See SPEC.md for the contract.
 
 import contextlib
 import datetime
-import hashlib
-import hmac
+import errno
 import json
 import logging
 import os
-import select
 import signal
 import socket
 import sqlite3
@@ -19,11 +17,11 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import geoip
+import live
 import movelog
 import tower
 
@@ -34,7 +32,7 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 MAX_BODY = 4096
 HEARTBEAT_SECONDS = 15.0
 SSE_SNDBUF = 8192
-COALESCE_AFTER = 20  # a viewer more than this many events behind gets one snapshot instead
+BODY_TIMEOUT = 10.0  # seconds to receive a request body once its headers are in
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DOORS = ("web", "api", "mcp")
 ERROR_STATUS = {"finished": 409, "stale": 409, "not_next": 409, "illegal": 422}
@@ -42,6 +40,15 @@ ERROR_STATUS = {"finished": 409, "stale": 409, "not_next": 409, "illegal": 422}
 
 class BadRequest(Exception):
     pass
+
+
+class RequestTimeout(Exception):
+    pass
+
+
+def _printable(text):
+    """Control characters in a client-supplied request line must not reach the log raw."""
+    return "".join(ch if " " <= ch <= "~" else f"\\x{ord(ch):02x}" for ch in text)
 
 
 def parse_move_args(obj):
@@ -130,66 +137,7 @@ class Store:
         self.conn.close()
 
 
-# ---------------------------------------------------------------- live viewers
-
-class Viewer:
-    """One SSE client. The mover only appends here; it never waits on the socket."""
-
-    def __init__(self):
-        self.cond = threading.Condition()
-        self.events = deque()
-        self.behind = False  # True: dropped events, owe this client a snapshot
-
-    def push(self, event, data):
-        with self.cond:
-            if self.behind:
-                return
-            if len(self.events) >= COALESCE_AFTER:
-                self.events.clear()
-                self.behind = True
-            else:
-                self.events.append((event, data))
-            self.cond.notify()
-
-    def take(self, timeout):
-        """Wait up to `timeout` s; return (events, behind) and reset both."""
-        with self.cond:
-            if not self.events and not self.behind:
-                self.cond.wait(timeout)
-            events, behind = list(self.events), self.behind
-            self.events.clear()
-            self.behind = False
-            return events, behind
-
-
-class Presence:
-    """Distinct clients per door seen within the last `window` seconds.
-
-    A client is a keyed hash of its address under a random per-process key that is never
-    configurable, exposed or stored, so not even memory holds an address. In memory only;
-    expired entries are dropped on every count, so the dict holds one window of clients.
-    """
-
-    def __init__(self, window, clock=time.monotonic):
-        self.window = window
-        self.clock = clock
-        self.lock = threading.Lock()
-        self.last_seen = {"api": {}, "mcp": {}}
-        self._key = os.urandom(32)
-
-    def seen(self, door, address):
-        client = hmac.new(self._key, address.encode(), hashlib.sha256).digest()
-        with self.lock:
-            self.last_seen[door][client] = self.clock()
-
-    def counts(self):
-        cutoff = self.clock() - self.window
-        with self.lock:
-            for clients in self.last_seen.values():
-                for address in [a for a, t in clients.items() if t <= cutoff]:
-                    del clients[address]
-            return {door: len(clients) for door, clients in self.last_seen.items()}
-
+# ---------------------------------------------------------------- the tower
 
 class Tower:
     def __init__(self, store, max_viewers=1000, online_window=300.0, clock=time.monotonic,
@@ -198,16 +146,20 @@ class Tower:
         self.geo = geo or geoip.GeoIP()
         self.stats_ttl = stats_ttl
         self._stats_cache = (float("-inf"), None)
+        self._stats_lock = threading.Lock()   # single flight: concurrent misses wait for one scan
         self.max_viewers = max_viewers
         self.lock = threading.Lock()          # serialises every move
         self.viewers_lock = threading.Lock()
         self.viewers = set()
-        self.presence = Presence(online_window, clock)
-        self.online_lock = threading.Lock()
-        self._last_online = None
+        self.presence = live.Presence(online_window, clock)
         self.closed = threading.Event()
+        self.closing = False                  # set on shutdown: moves are refused from then on
+        self._inflight = 0                    # POST requests between arrival and response
+        self._inflight_cond = threading.Condition()
         n, by_door = store.load()
         self._snap = (n, by_door)              # replaced, never mutated: lock-free consistent reads
+        self.live = live.Broadcaster(self._snap, self.state, self.online)
+        self.fanout = live.Fanout(self.live, HEARTBEAT_SECONDS, stall_timeout=Handler.timeout)
 
     def online(self):
         return {"web": len(self.viewers), **self.presence.counts()}
@@ -234,6 +186,8 @@ class Tower:
     def move(self, src, dst, expect, door, who):
         """Returns (http_status, payload)."""
         with self.lock:
+            if self.closing:
+                return 503, {"error": "unavailable", "message": "The server is restarting; try again in a moment."}
             n, by_door = self._snap
             result = tower.decide(n, src, dst, expect)
             if isinstance(result, tower.Refusal):
@@ -242,10 +196,9 @@ class Tower:
             new_by_door = dict(by_door, **{door: by_door[door] + 1})
             at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
             self.store.save(result.move, new_by_door, (at.replace("+00:00", "Z"), door, who))  # commit first ...
-            self._snap = (result.move, new_by_door)
-            snap = self._snap
+            snap = self._snap = (result.move, new_by_door)
             moved = result.as_dict()
-            self._publish("move", dict(moved, door=door, viewers=len(self.viewers), **who))  # ... then broadcast
+            self.live.publish_move(snap, dict(moved, door=door, **who))  # ... then hand to the broadcaster
         return 200, {"moved": moved, "state": self.state(snap)}
 
     def moved_by(self, n):
@@ -269,52 +222,70 @@ class Tower:
 
     def stats(self):
         """SQL aggregates, cached for `stats_ttl` s so a busy page cannot turn them into a scan loop."""
-        computed_at, cached = self._stats_cache
-        if cached is not None and time.monotonic() - computed_at < self.stats_ttl:
+        def fresh_cache():
+            computed_at, cached = self._stats_cache
+            return cached if cached is not None and time.monotonic() - computed_at < self.stats_ttl else None
+        cached = fresh_cache()
+        if cached is not None:
             return cached
-        with self.store.reader() as conn:
-            fresh = movelog.stats(conn)
-        self._stats_cache = (time.monotonic(), fresh)
-        return fresh
+        with self._stats_lock:
+            cached = fresh_cache()  # someone else may have scanned while we waited
+            if cached is not None:
+                return cached
+            with self.store.reader() as conn:
+                fresh = movelog.stats(conn)
+            self._stats_cache = (time.monotonic(), fresh)
+            return fresh
 
-    def add_viewer(self):
+    def add_viewer(self, viewer):
+        """Register a viewer; False when the cap is reached. The broadcaster announces the count."""
         with self.viewers_lock:
             if len(self.viewers) >= self.max_viewers:
-                return None
-            viewer = Viewer()
+                return False
             self.viewers.add(viewer)
-        self.announce_online(skip=viewer)  # the newcomer learns the counts from its opening snapshot
-        return viewer
+            return True
 
     def remove_viewer(self, viewer):
         with self.viewers_lock:
-            if viewer not in self.viewers:
-                return
             self.viewers.discard(viewer)
-        self.announce_online()
 
-    def announce_online(self, skip=None):
-        """Broadcast `viewers` when any online number changed since the last broadcast."""
-        with self.online_lock:
-            online = self.online()
-            if online == self._last_online:
-                return
-            self._last_online = online
-            self._publish("viewers", {"viewers": online["web"], "online": online}, skip)
+    def run_broadcaster(self, tick, online_tick):
+        """~5 Hz frames for viewers; presence expiry every `online_tick` s rides the same thread."""
+        last_prune = [time.monotonic()]
 
-    def run_online_ticker(self, interval):
-        """api/mcp presence expires with time, not with events: re-check it periodically."""
-        while not self.closed.wait(interval):
-            try:
-                self.announce_online()
-            except Exception:
-                log.exception("online ticker")
+        def prune_when_due():
+            if time.monotonic() - last_prune[0] >= online_tick:
+                last_prune[0] = time.monotonic()
+                self.presence.prune()
+        self.live.run(self.closed, tick, prune_when_due)
 
-    def _publish(self, event, data, skip=None):
-        with self.viewers_lock:
-            viewers = [v for v in self.viewers if v is not skip]
-        for viewer in viewers:
-            viewer.push(event, data)
+    # -- graceful shutdown
+
+    @contextlib.contextmanager
+    def inflight(self):
+        with self._inflight_cond:
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            with self._inflight_cond:
+                self._inflight -= 1
+                self._inflight_cond.notify_all()
+
+    def shutdown(self, grace=5.0):
+        """Refuse new moves, let in-flight responses go out, then close the store under the lock."""
+        with self.lock:
+            self.closing = True
+        started = time.monotonic()
+        with self._inflight_cond:
+            drained = self._inflight_cond.wait_for(lambda: self._inflight == 0, grace)
+            left = self._inflight
+        log.info("shutdown: in-flight requests %s after %.2f s (%d left)",
+                 "drained" if drained else "NOT drained", time.monotonic() - started, left)
+        with self.lock:
+            self.store.close()
+        self.closed.set()
+        self.live.wake_all()
 
 
 # ---------------------------------------------------------------- MCP
@@ -452,7 +423,11 @@ class Handler(BaseHTTPRequestHandler):
     # -- plumbing
 
     def log_message(self, fmt, *args):
-        log.info("%s", fmt % args)  # never the client address: see SPEC "Move log"
+        log.info("%s", _printable(fmt % args))  # never the client address: see SPEC "Move log"
+
+    def send_response(self, code, message=None):
+        self._response_started = True  # from here on, an error must not write a second response
+        super().send_response(code, message)
 
     def send_error(self, code, message=None, explain=None):
         """JSON instead of the stdlib HTML error page (malformed requests, etc.)."""
@@ -494,12 +469,25 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise BadRequest("Invalid Content-Length.")
         if length > MAX_BODY:
-            self.close_connection = True  # the unread body would poison the keep-alive stream
             raise BadRequest(f"Body larger than {MAX_BODY} bytes.")
-        return self.rfile.read(length)
+        self._body_consumed = True
+        self.connection.settimeout(BODY_TIMEOUT)
+        try:
+            body = self.rfile.read(length)
+        except socket.timeout:
+            self.close_connection = True
+            raise RequestTimeout() from None
+        finally:
+            self.connection.settimeout(self.timeout)
+        if len(body) < length:
+            self.close_connection = True
+            raise BadRequest("Body shorter than its Content-Length.")
+        return body
 
     def _route(self, routes):
         path = urllib.parse.urlsplit(self.path).path
+        self._response_started = False
+        self._body_consumed = False
         try:
             handler = routes.get(path)
             if handler is not None:
@@ -511,15 +499,25 @@ class Handler(BaseHTTPRequestHandler):
             if self.command in ("GET", "HEAD"):
                 return self._static(path)
             return self._not_found()
-        except (BrokenPipeError, ConnectionResetError):
+        except RequestTimeout:
+            self._json(408, {"error": "timeout", "message": f"The body did not arrive within {BODY_TIMEOUT:g} s."})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
             self.close_connection = True
         except Exception:
-            log.exception("unhandled error on %s %s", self.command, self.path)
+            log.exception("unhandled error on %s %s", self.command, _printable(self.path))
             self.close_connection = True
-            try:
-                self._json(500, {"error": "internal", "message": "Something broke on our side; it is logged."})
-            except Exception:
-                pass
+            if not self._response_started:  # never append a JSON 500 to a response already under way
+                try:
+                    self._json(500, {"error": "internal", "message": "Something broke on our side; it is logged."})
+                except Exception:
+                    pass
+        finally:
+            if not self._body_consumed and self._may_have_body():
+                self.close_connection = True  # an unread body would be parsed as the next request
+
+    def _may_have_body(self):
+        return (self.headers.get("Content-Length", "").strip() not in ("", "0")
+                or "Transfer-Encoding" in self.headers)
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -532,7 +530,8 @@ class Handler(BaseHTTPRequestHandler):
         self._route({"/api/state": self._get_state, "/api": self._describe, "/healthz": self._healthz})
 
     def do_POST(self):
-        self._route({"/api/move": self._post_move, "/mcp": self._mcp})
+        with self.app.inflight():  # shutdown waits for these responses before closing the store
+            self._route({"/api/move": self._post_move, "/mcp": self._mcp})
 
     def do_PUT(self):
         self._route({})
@@ -605,8 +604,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_body()
             try:
                 obj = json.loads(body) if body.strip() else None
-            except ValueError:
-                raise BadRequest("Body is not valid JSON.")
+            except (ValueError, RecursionError):
+                raise BadRequest("Body is not valid JSON.") from None
             src, dst, expect = parse_move_args(obj)
         except BadRequest as e:
             return self._json(400, {"error": "bad_request", "message": str(e)})
@@ -635,71 +634,44 @@ class Handler(BaseHTTPRequestHandler):
     # -- SSE
 
     def _events(self):
-        viewer = self.app.add_viewer()
-        if viewer is None:
-            return self._json(503, {"error": "too_many_viewers", "message": "Too many viewers right now; retry soon."},
-                              [("Retry-After", "30")])
-        self.close_connection = True
-        # A small kernel send buffer keeps a stalled viewer's backlog in our bounded queue,
-        # where it coalesces into one snapshot, instead of thousands of stale events in the kernel.
-        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SSE_SNDBUF)
+        viewer = object()
+        registered = False
         try:
+            registered = self.app.add_viewer(viewer)
+            if not registered:
+                return self._json(503, {"error": "too_many_viewers",
+                                        "message": "Too many viewers right now; retry soon."}, [("Retry-After", "30")])
+            self.close_connection = True
+            # A small kernel send buffer keeps a stalled viewer from buffering thousands of stale
+            # events in the kernel: it blocks instead, falls behind, and catches up by snapshot.
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SSE_SNDBUF)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
-            self._stream(viewer)
+            self._stream()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
-            pass  # the viewer went away (or stopped reading for `timeout` seconds)
+            self.close_connection = True  # the viewer went away (or stopped reading for `timeout` s)
         except OSError as e:
+            self.close_connection = True
             log.info("sse client dropped: %s", e)
         finally:
-            self.app.remove_viewer(viewer)
+            if registered:
+                self.app.remove_viewer(viewer)
 
-    def _stream(self, viewer):
-        snap = self.app.state()
-        last = snap["move"]
-        self._send_event("state", snap, prefix="retry: 3000\n")
-        last_write = time.monotonic()
-        while not self.app.closed.is_set():
-            events, behind = viewer.take(timeout=1.0)
-            wrote = False
-            if behind:
-                snap = self.app.state()
-                last = snap["move"]
-                self._send_event("state", snap)
-                wrote = True
-            for event, data in events:
-                if event == "move":
-                    if data["move"] <= last:
-                        continue  # already covered by a snapshot this client has
-                    last = data["move"]
-                self._send_event(event, data)
-                wrote = True
-            if wrote:
-                last_write = time.monotonic()
-            elif self._peer_closed():
-                return
-            elif time.monotonic() - last_write >= HEARTBEAT_SECONDS:
-                self.wfile.write(b": ping\n\n")
-                self.wfile.flush()
-                last_write = time.monotonic()
+    def _stream(self):
+        """Send the opening snapshot, then hand the socket to the fan-out thread until it is done."""
+        frame = self.app.live.current()
+        self._write(b"retry: 3000\n" + frame.snapshot())
+        done = self.app.fanout.attach(self.connection, frame.gen)
+        while not done.wait(1.0) and not self.app.closed.is_set():
+            pass
 
-    def _send_event(self, event, data, prefix=""):
-        self.wfile.write(f"{prefix}event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode())
+    def _write(self, data):
+        self.wfile.write(data)
         self.wfile.flush()
-
-    def _peer_closed(self):
-        """An EventSource never sends after its request: readable with no data means it hung up."""
-        readable, _, _ = select.select([self.connection], [], [], 0)
-        if not readable:
-            return False
-        try:
-            return self.connection.recv(1, socket.MSG_PEEK) == b""
-        except OSError:
-            return True
 
     # -- MCP
 
@@ -718,7 +690,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._rpc_error(400, None, -32600, str(e))
         try:
             msg = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._rpc_error(400, None, -32700, "Parse error: body is not JSON.")
         if isinstance(msg, list):
             return self._rpc_error(400, None, -32600, "Batches are not supported.")
@@ -728,14 +700,18 @@ class Handler(BaseHTTPRequestHandler):
             if "result" in msg or "error" in msg:
                 return self._empty(202)  # a response to us; we never ask, so just acknowledge
             return self._rpc_error(400, None, -32600, "Missing method.")
-        method, params = msg["method"], msg.get("params") or {}
-        if not isinstance(method, str) or not isinstance(params, dict):
-            return self._rpc_error(400, msg.get("id"), -32600, "Invalid method or params.")
+        method, params = msg["method"], msg.get("params", {})
+        if not isinstance(method, str):
+            return self._rpc_error(400, msg.get("id"), -32600, "Invalid method.")
         if "id" not in msg:
             return self._empty(202)  # notification (e.g. notifications/initialized)
         msg_id = msg["id"]
         if isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)):
             return self._rpc_error(400, None, -32600, "id must be a string or an integer.")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return self._rpc_error(200, msg_id, -32602, "Invalid params: expected an object.")
         kind, value = mcp_dispatch(self.app, method, params, who)
         if kind == "error":
             return self._rpc_error(200, msg_id, *value)
@@ -780,23 +756,48 @@ API_DESCRIPTION = {
 class TowerServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
+    _last_accept_error = 0.0
 
     def __init__(self, address, app, public_dir):
         self.app = app
         self.public_dir = Path(public_dir)
         super().__init__(address, Handler)
 
+    def get_request(self):
+        """socketserver drops accept() errors silently; out of descriptors must be loud."""
+        try:
+            return self.socket.accept()
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                now = time.monotonic()
+                if now - self._last_accept_error >= 10:
+                    self._last_accept_error = now
+                    log.error("accept() failed: %s. Viewers and requests are being refused; "
+                              "raise LimitNOFILE (open SSE streams use one descriptor each).", e)
+                time.sleep(0.05)  # the listener stays readable: do not spin on it
+            raise
+
+    def handle_error(self, request, client_address):
+        """No tracebacks for clients that hung up; others logged once, without the address."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, socket.timeout)):
+            return
+        log.exception("unhandled error in a request thread")
+
     def server_close(self):
-        self.app.closed.set()
+        """Stop accepting, then let the tower finish in-flight moves before the store closes."""
         super().server_close()
+        self.app.shutdown()
 
 
 def make_server(host, port, db_path, max_viewers=1000, public_dir=None,
                 online_window=300.0, online_tick=10.0, clock=time.monotonic,
-                geo=None, stats_ttl=5.0):
+                geo=None, stats_ttl=5.0, live_tick=0.2):
     app = Tower(Store(db_path), max_viewers, online_window, clock, geo, stats_ttl)
     httpd = TowerServer((host, port), app, public_dir or Path(__file__).resolve().parent / "public")
-    threading.Thread(target=app.run_online_ticker, args=(online_tick,), daemon=True, name="online").start()
+    threading.Thread(target=app.run_broadcaster, args=(live_tick, online_tick), daemon=True,
+                     name="broadcaster").start()
+    threading.Thread(target=app.fanout.run, args=(app.closed,), daemon=True, name="fanout").start()
     return httpd
 
 
@@ -823,10 +824,6 @@ def _load_geoip(path):
     return geo
 
 
-def _stop(signum, frame):
-    raise KeyboardInterrupt  # unwinds serve_forever in the main thread; every move is already committed
-
-
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     host = os.environ.get("BIND", "127.0.0.1")
@@ -835,16 +832,21 @@ def main():
     server = make_server(host, port, db, _env_int("HANOI_MAX_VIEWERS", 1000),
                          online_window=_env_int("HANOI_ONLINE_WINDOW", 300),
                          geo=_load_geoip(os.environ.get("HANOI_GEOIP_CSV")))
-    signal.signal(signal.SIGTERM, _stop)
+    def stop(signum, frame):
+        # Ask serve_forever to return at its next loop boundary, from another thread (shutdown()
+        # blocks until it does). Raising in the main thread instead could interrupt accept()
+        # mid-handoff, and socketserver would then half-close a socket a handler thread was
+        # still using: the move committed, its response lost.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     log.info("The Tower on http://%s:%d (db %s, move %d)", host, server.server_address[1], db,
              server.app.state()["move"])
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         server.server_close()
-        server.app.store.close()
+        log.info("stopped at move %d", server.app.state()["move"])
 
 
 if __name__ == "__main__":

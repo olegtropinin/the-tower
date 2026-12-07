@@ -83,16 +83,27 @@ IP geolocation by [DB-IP](https://db-ip.com) (IP to Country Lite, CC BY 4.0).
   TEXT and handled as Python ints.
 - **SSE, not WebSockets.** Server → browser is all the push the product needs; SSE plus
   `POST` works through any proxy and with no dependency.
-- **A slow viewer can never slow a mover.** Each viewer has a queue of at most 20 events;
-  the mover only appends. A viewer that falls further behind gets one state snapshot
-  instead of the backlog. Viewer sockets use a small kernel send buffer so a stalled
-  viewer's backlog lands in that bounded queue rather than piling up in the kernel.
+- **Viewers cost movers nothing.** A move appends one dict for the broadcaster and returns.
+  About 5 times a second the broadcaster serialises one frame (the new move events, or one
+  state snapshot if more than 20 arrived) and a single fan-out thread writes it to every
+  viewer with non-blocking `send()`; a viewer that missed a frame gets that frame's
+  snapshot. An earlier design woke one thread per viewer per move inside the move lock:
+  16 movers fell from ~4,600 to ~150 moves/s with 300 viewers. Now they make ~3,900
+  moves/s with 900–1,000 viewers (p50 4 ms, ~85 MB RSS). Live updates therefore arrive
+  up to 200 ms late, which nobody watching a tower can see.
+- **Descriptors are watched with poll/kqueue/epoll, never `select()`**, which cannot see
+  descriptors above 1023. Each open stream holds one descriptor, so the service needs a
+  `LimitNOFILE` well above `HANOI_MAX_VIEWERS`; running out is logged as an error.
+- **Shutdown loses nothing.** SIGTERM stops the accept loop at a clean boundary, refuses new
+  moves with 503, waits for in-flight responses, then closes the database under the move
+  lock: every committed move was acknowledged to its caller.
 - **Standard library only.** `http.server`, `sqlite3`, `threading`: nothing to install,
-  nothing to update; four Python files to deploy next to `public/`.
+  nothing to update; five Python files to deploy next to `public/`.
 - **Who is online is memory, not data.** `online.api` / `online.mcp` count distinct clients
   seen in the last 5 minutes (by nginx's `X-Real-IP`, trusted only from a loopback peer),
-  keyed by an HMAC of the address under a per-process random key. The dict is pruned on
-  every read and never written to disk or logged; a restart resets the counts to zero.
+  keyed by an HMAC of the address (IPv6: of its /64) under a per-process random key. Counting
+  is O(1); the broadcaster prunes expired clients every 10 s; at most 200,000 clients per
+  door are tracked. Never written to disk or logged; a restart resets the counts to zero.
 - **The log row commits with the counter.** One transaction updates the counter and inserts
   the move's row, so there is never a move without its log entry or the other way round.
   The key is the move number as 20-digit zero-padded TEXT: it passes 2^63 like the counter,
