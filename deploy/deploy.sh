@@ -12,7 +12,7 @@ SSH=(ssh -o BatchMode=yes -i "$KEY" "$PVE")
 
 make check >/dev/null || { echo "make check failed: not deploying" >&2; exit 1; }
 
-tar czf /tmp/hanoi.tgz server.py tower.py geoip.py movelog.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
+COPYFILE_DISABLE=1 tar --no-xattrs -czf /tmp/hanoi.tgz server.py tower.py geoip.py movelog.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
 scp -q -i "$KEY" /tmp/hanoi.tgz "$PVE:/tmp/hanoi.tgz"
 "${SSH[@]}" "pct push $CT /tmp/hanoi.tgz /tmp/hanoi.tgz && pct exec $CT -- bash -ec '
   mkdir -p /opt/hanoi/data && tar xzf /tmp/hanoi.tgz -C /opt/hanoi
