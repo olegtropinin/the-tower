@@ -4,16 +4,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PVE=${PVE:-root@<proxmox-host>}
-CT=${CT:-112}
+# Where it goes lives outside the repo: deploy/target.env (gitignored) or the environment.
+#   PVE=root@<proxmox-host>  CT=<container id>  KEY=<ssh key>  URL=<public url>
+[ -f deploy/target.env ] && . deploy/target.env
+: "${PVE:?set PVE in deploy/target.env}" "${CT:?set CT in deploy/target.env}"
 KEY=${KEY:-$HOME/.ssh/id_ed25519}
 URL=${URL:-https://hanoi.keepanchored.com}
+TGZ=$(mktemp -t hanoi.XXXXXX).tgz
 SSH=(ssh -o BatchMode=yes -i "$KEY" "$PVE")
 
 make check >/dev/null || { echo "make check failed: not deploying" >&2; exit 1; }
 
-COPYFILE_DISABLE=1 tar --no-xattrs -czf /tmp/hanoi.tgz server.py tower.py geoip.py movelog.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
-scp -q -i "$KEY" /tmp/hanoi.tgz "$PVE:/tmp/hanoi.tgz"
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$TGZ" server.py tower.py geoip.py movelog.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
+scp -q -i "$KEY" "$TGZ" "$PVE:/tmp/hanoi.tgz"
 "${SSH[@]}" "pct push $CT /tmp/hanoi.tgz /tmp/hanoi.tgz && pct exec $CT -- bash -ec '
   mkdir -p /opt/hanoi/data && tar xzf /tmp/hanoi.tgz -C /opt/hanoi
   # DB-IP Lite country file (CC BY 4.0): fetch this month once; keep the last good copy on failure.

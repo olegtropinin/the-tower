@@ -25,7 +25,10 @@ web page, HTTP JSON API, MCP (Streamable HTTP).
    lock in one process. A caller may send `expect` = the move number it believes is next
    (`n+1`); if `n+1 != expect` → `409 stale` with the current state, nothing moved. This
    makes agent retries idempotent. Two people racing for the same explicit move: the
-   first wins, the second gets `409 not_next` with the fresh state.
+   first wins. A loser that sent `expect` gets `409 stale`; a loser without it gets
+   whatever its move now is against the new tower — usually `422 illegal`, because the
+   same from/to rarely stays legal. The server cannot tell "you were slower" from "you
+   broke the rules" without `expect`, so every client that cares (the page does) sends it.
 4. **Every page sees every move live** via Server-Sent Events.
 
 ## Pegs and disks

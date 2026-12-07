@@ -2,3 +2,4 @@ hanoi.db*
 __pycache__/
 .DS_Store
 data/
+deploy/target.env
