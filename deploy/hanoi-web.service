@@ -20,6 +20,8 @@ StateDirectoryMode=0750
 LimitNOFILE=8192
 TasksMax=2048
 MemoryMax=1G
+# Never more than 1.5 of the 4 cores: a crowd slows the tower, not the neighbours.
+CPUQuota=150%
 NoNewPrivileges=true
 PrivateDevices=true
 ProtectKernelTunables=true
