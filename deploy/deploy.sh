@@ -19,10 +19,18 @@ COPYFILE_DISABLE=1 tar --no-xattrs -czf "$TGZ" server.py tower.py geoip.py movel
 scp -q -i "$KEY" "$TGZ" "$PVE:/tmp/hanoi.tgz"
 "${SSH[@]}" "pct push $CT /tmp/hanoi.tgz /tmp/hanoi.tgz && pct exec $CT -- bash -ec '
   mkdir -p /opt/hanoi/data && tar xzf /tmp/hanoi.tgz -C /opt/hanoi
-  # DB-IP Lite country file (CC BY 4.0): fetch this month once; keep the last good copy on failure.
-  F=/opt/hanoi/data/dbip-country-lite-$(date -u +%Y-%m).csv.gz
-  if [ ! -s \$F ]; then curl -fsSL -o \$F.tmp https://download.db-ip.com/free/\$(basename \$F) && mv \$F.tmp \$F || rm -f \$F.tmp; fi
-  ln -sfn \$(ls -1 /opt/hanoi/data/dbip-country-lite-*.csv.gz | tail -1) /opt/hanoi/data/dbip-country-lite.csv.gz
+  # DB-IP Lite country file (CC BY 4.0). Fetch this month once, verify it loads, and only
+  # then switch the link; a bad or failed download keeps the last good copy serving.
+  D=/opt/hanoi/data; F=\$D/dbip-country-lite-\$(date -u +%Y-%m).csv.gz
+  if [ ! -s \$F ]; then
+    if curl -fsSL -o \$F.tmp https://download.db-ip.com/free/\$(basename \$F) && python3 /opt/hanoi/geoip.py verify \$F.tmp; then
+      mv \$F.tmp \$F
+    else
+      rm -f \$F.tmp; echo \"WARN: DB-IP download or verify failed; keeping the previous file\" >&2
+    fi
+  fi
+  L=\$(ls -1 \$D/dbip-country-lite-20*.csv.gz 2>/dev/null | tail -1)
+  if [ -n \"\$L\" ]; then ln -sfn \"\$L\" \$D/dbip-country-lite.csv.gz; else echo \"WARN: no GeoIP file; countries will be null\" >&2; fi
   install -m 644 /opt/hanoi/deploy/hanoi-web.service /etc/systemd/system/hanoi-web.service
   install -m 644 /opt/hanoi/deploy/nginx-hanoi.conf /etc/nginx/conf.d/hanoi.conf
   systemctl daemon-reload && systemctl enable -q hanoi-web && systemctl restart hanoi-web
