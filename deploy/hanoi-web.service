@@ -10,7 +10,7 @@ WorkingDirectory=/opt/hanoi
 Environment=PORT=3004
 Environment=BIND=127.0.0.1
 Environment=HANOI_DB=/var/lib/hanoi/hanoi.db
-Environment=HANOI_GEOIP_CSV=/opt/hanoi/data/dbip-country-lite.csv.gz
+Environment=HANOI_GEOIP_CSV=/opt/hanoi-data/dbip-country-lite.csv.gz
 Environment=PYTHONUNBUFFERED=1
 # Measured on this container 2026-12-08: 3000 streams = ~2.7-3k threads, 145 MB RSS, moves unaffected.
 Environment=HANOI_MAX_VIEWERS=3000

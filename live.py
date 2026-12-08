@@ -195,8 +195,13 @@ class Fanout:
         with self.lock:
             joining, self.joining = self.joining, []
         for conn in joining:
-            self.conns[conn.sock.fileno()] = conn
-            self.selector.register(conn.sock, selectors.EVENT_READ, conn)
+            try:
+                self.conns[conn.sock.fileno()] = conn
+                self.selector.register(conn.sock, selectors.EVENT_READ, conn)
+            except (OSError, ValueError, KeyError):
+                # The socket died between accept and adoption: release its thread and
+                # slot now, and keep adopting the others.
+                self._drop(conn)
 
     def _drop_hung_up(self):
         """An EventSource never sends after its request: readable means EOF, reset or junk."""
@@ -245,9 +250,13 @@ class Fanout:
             conn.stalled_since = None
 
     def _drop(self, conn):
-        if self.conns.pop(conn.sock.fileno(), None) is not None:
+        try:
+            self.conns.pop(conn.sock.fileno(), None)
             self.selector.unregister(conn.sock)
-        conn.done.set()  # the request thread returns and socketserver closes the socket
+        except (OSError, ValueError, KeyError):
+            pass  # never registered, or the socket is already closed
+        finally:
+            conn.done.set()  # the request thread returns and socketserver closes the socket
 
 
 class Presence:
@@ -255,7 +264,7 @@ class Presence:
 
     A client is a keyed hash of its address (IPv6: of its /64, which one subscriber usually
     owns whole) under a random per-process key that is never configurable, exposed or
-    stored, so not even memory holds an address. Counting is O(1); expiry happens in
+    stored: addresses are not kept as plain text, and the key dies with the process. Counting is O(1); expiry happens in
     prune(), which only the broadcaster calls. At most MAX_CLIENTS per door are tracked:
     beyond that the count saturates instead of the dict growing.
     """

@@ -175,7 +175,13 @@ def backfill_counts(conn) -> bool:
             not conn.execute("SELECT 1 FROM moves LIMIT 1").fetchone():
         return False
     conn.execute("INSERT INTO country_counts SELECT COALESCE(country, ''), COUNT(*) FROM moves GROUP BY 1")
-    conn.execute("INSERT INTO client_counts SELECT COALESCE(client, ''), COUNT(*) FROM moves GROUP BY 1")
+    # Rows logged before the allowlist may hold free text: fold anything non-canonical
+    # into "other" so the totals never re-publish it.
+    totals = {}
+    for client, n in conn.execute("SELECT COALESCE(client, ''), COUNT(*) FROM moves GROUP BY 1"):
+        name = client if client in ("", "other") or is_canonical(client) else "other"
+        totals[name] = totals.get(name, 0) + n
+    conn.executemany("INSERT INTO client_counts VALUES (?, ?)", totals.items())
     return True
 
 

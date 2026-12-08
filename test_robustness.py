@@ -329,3 +329,22 @@ class GracefulShutdown(ServerProcess, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FanoutReleasesViewersItCannotAdopt(unittest.TestCase):
+
+    def test_a_socket_dead_before_adoption_frees_its_thread_and_slot(self):
+        # Prevents: a viewer thread waiting forever, holding a slot, when register() fails.
+        fanout = live.Fanout(broadcaster=None)
+        alive_a, alive_b = socket.socketpair()
+        dead_a, dead_b = socket.socketpair()
+        dead_done = fanout.attach(dead_a, 0, 0)
+        alive_done = fanout.attach(alive_a, 0, 0)
+        dead_a.close()  # fileno() is now -1: register() raises
+        fanout._adopt()
+        self.assertTrue(dead_done.is_set(), "the dead viewer's thread is released")
+        self.assertFalse(alive_done.is_set(), "the live viewer is still adopted")
+        self.assertEqual(list(fanout.conns.values())[0].sock, alive_a)
+        self.assertEqual(len(fanout.conns), 1)
+        for s in (alive_a, alive_b, dead_b):
+            s.close()

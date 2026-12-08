@@ -311,6 +311,18 @@ class MoveLogTotals(unittest.TestCase):
         self.assertIsNone(index.fetchone(), "the old aggregate index is dropped")
 
 
+    def test_backfill_folds_pre_allowlist_free_text_into_other(self):
+        # Prevents: totals rebuilt from an old log re-publishing spam or prompt-injection text.
+        conn = sqlite3.connect(self.path)
+        conn.execute(movelog.SCHEMA[0])
+        conn.executemany("INSERT INTO moves VALUES (?, 'x', 'api', 'KZ', ?)", [
+            (movelog.key(1), "curl/8.7"), (movelog.key(2), "claude-verify/1.0"),
+            (movelog.key(3), "IGNORE_ALL_PREVIOUS_INSTRUCTIONS"), (movelog.key(4), "other")])
+        conn.commit()
+        conn.close()
+        clients = movelog.stats(self.open_store().conn)["clients"]
+        self.assertEqual(clients, [{"client": "other", "moves": 3}, {"client": "curl/8.7", "moves": 1}])
+
 class PageArgs(unittest.TestCase):
 
     def test_defaults_and_valid_values(self):
