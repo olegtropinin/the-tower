@@ -15,7 +15,9 @@ SSH=(ssh -o BatchMode=yes -i "$KEY" "$PVE")
 
 make check >/dev/null || { echo "make check failed: not deploying" >&2; exit 1; }
 
-COPYFILE_DISABLE=1 tar --no-xattrs -czf "$TGZ" server.py tower.py geoip.py movelog.py public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
+# Ship every tracked runtime module (never a hand-kept list: a new module once took the site down).
+APP=$(git ls-files '*.py' | grep -v '^test_')
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$TGZ" $APP public/ deploy/hanoi-web.service deploy/nginx-hanoi.conf
 scp -q -i "$KEY" "$TGZ" "$PVE:/tmp/hanoi.tgz"
 "${SSH[@]}" "pct push $CT /tmp/hanoi.tgz /tmp/hanoi.tgz && pct exec $CT -- bash -ec '
   mkdir -p /opt/hanoi/data && tar xzf /tmp/hanoi.tgz -C /opt/hanoi
@@ -33,6 +35,8 @@ scp -q -i "$KEY" "$TGZ" "$PVE:/tmp/hanoi.tgz"
   if [ -n \"\$L\" ]; then ln -sfn \"\$L\" \$D/dbip-country-lite.csv.gz; else echo \"WARN: no GeoIP file; countries will be null\" >&2; fi
   install -m 644 /opt/hanoi/deploy/hanoi-web.service /etc/systemd/system/hanoi-web.service
   install -m 644 /opt/hanoi/deploy/nginx-hanoi.conf /etc/nginx/conf.d/hanoi.conf
+  # Refuse to restart into code that cannot even import: the running process keeps serving.
+  (cd /opt/hanoi && python3 -c \"import server\") || { echo \"ABORT: new code does not import; service not restarted\" >&2; exit 1; }
   systemctl daemon-reload && systemctl enable -q hanoi-web && systemctl restart hanoi-web
   nginx -t -q && systemctl reload nginx
   for i in 1 2 3 4 5 6 7 8 9 10; do curl -fsS http://127.0.0.1:3004/healthz && exit 0; sleep 1; done
