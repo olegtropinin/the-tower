@@ -251,7 +251,11 @@ footer a:hover { color: var(--gold); }
   <dl class="facts">
     <div class="wide">
       <dt>When the world ends</dt>
-      <dd><span id="eta">Measuring the pace…</span><span class="eta-sub" id="etaSub"></span></dd>
+      <dd><span id="eta">…</span><span class="eta-sub" id="etaSub"></span></dd>
+    </div>
+    <div>
+      <dt>Last move</dt>
+      <dd id="lastAgo">…</dd>
     </div>
     <div>
       <dt>Next move by the legend</dt>
@@ -287,7 +291,7 @@ footer a:hover { color: var(--gold); }
         <p class="lookup-out" id="lookupOut" aria-live="polite"></p>
       </div>
     </div>
-    <p class="privacy">Each move logs time, country, door and client. IP addresses are not stored — not with moves and not in access logs. <a href="https://db-ip.com" rel="noopener">IP geolocation by DB-IP</a>.</p>
+    <p class="privacy">Each move logs time, country, door and client. IP addresses are not stored — not with moves and not in access logs. <a href="https://db-ip.com" target="_blank" rel="noopener">IP geolocation by DB-IP</a>.</p>
   </section>
 
   <section class="prose" aria-labelledby="legendH">
@@ -325,7 +329,7 @@ footer a:hover { color: var(--gold); }
 
   <footer>
     <p>No accounts, no records of who moved what. Only the count.</p>
-    <p>Built by <a href="https://keepanchored.com" rel="noopener">Keep Anchored</a> — every capability has four doors: a page, an API, MCP, and a CLI. <a href="https://github.com/olegtropinin/the-tower" rel="noopener">Source on GitHub</a>.</p>
+    <p>Built by <a href="https://keepanchored.com" target="_blank" rel="noopener">Keep Anchored</a> — every capability has four doors: a page, an API, MCP, and a CLI. <a href="https://github.com/olegtropinin/the-tower" target="_blank" rel="noopener">Source on GitHub</a>.</p>
   </footer>
 </div>
 
@@ -341,7 +345,6 @@ footer a:hover { color: var(--gold); }
   const SVGNS = "http://www.w3.org/2000/svg";
   const YEAR_S = 31557600;
   const UNIVERSE_YEARS = 13.8e9;
-  const PACE_WINDOW_MS = 60000;
 
   const $ = (id) => document.getElementById(id);
   const svg = $("tower"), gBase = $("base"), gDisks = $("disks"), gHits = $("hits");
@@ -358,7 +361,8 @@ footer a:hover { color: var(--gold); }
   let selected = null;           // peg index whose top disk is held
   let lastDisk = null;           // most recently moved disk, highlighted
   let inFlight = false;
-  const paceSamples = [];        // [timeMs, move]
+  let firstAt = null;            // ms: when the first logged move was made (server fact, shared)
+  let lastAt = null;             // ms: when the latest move was made (server fact, shared)
 
   const pegIndex = (p) => (typeof p === "number" ? p : LETTERS.indexOf(String(p).toUpperCase()));
   const fmtInt = (n) => Number(n).toLocaleString("en-US");
@@ -525,7 +529,7 @@ footer a:hover { color: var(--gold); }
     if (fromStream || !presenceLive) setOnline(st.viewers, st.online);
     if (moved) { lastDisk = null; if (selected !== null) clearSelection(); }
     if (selected !== null && !pegs[selected].length) selected = null;
-    paceSamples.push([Date.now(), lastMove]);
+    noteTimes(st.first_move_at, st.last_move_at);
     restoreDiskOrder();
     placeAll();
     renderNumbers();
@@ -583,7 +587,7 @@ footer a:hover { color: var(--gold); }
     }
     animateMove(m.disk, from, to, fromY, pegs[to].length - 1);
     updatePegLabels();
-    paceSamples.push([Date.now(), lastMove]);
+    noteTimes(null, m.at || new Date().toISOString());
     renderNumbers();
     announceThrottled(m);
     if (!m.door && !viaPoll) scheduleDoorRefresh(); // older servers do not say which door a move came through
@@ -673,28 +677,42 @@ footer a:hover { color: var(--gold); }
     return `one move every ${Math.round(1 / r)} seconds`;
   }
 
+  // Times only ever move forward, whichever source (snapshot, poll, own POST, event) is older.
+  function noteTimes(first, last) {
+    const f = first ? Date.parse(first) : NaN, l = last ? Date.parse(last) : NaN;
+    if (!Number.isNaN(f) && firstAt === null) firstAt = f;
+    if (!Number.isNaN(l) && (lastAt === null || l > lastAt)) lastAt = l;
+    if (firstAt === null && lastAt !== null) firstAt = lastAt;
+  }
+  function agoWords(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));  // clamp: this clock may run behind the server's
+    if (s < 5) return "just now";
+    if (s < 60) return `${s} seconds ago`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return m === 1 ? "a minute ago" : `${m} minutes ago`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return h === 1 ? "an hour ago" : `${h} hours ago`;
+    return `${Math.floor(h / 24)} days ago`;
+  }
+
+  // The pace is the tower's own average since its first logged move: the same for every
+  // viewer, unchanged by a reload, and not "never" just because the last minute was quiet.
   function renderEta() {
-    const eta = $("eta"), sub = $("etaSub");
+    const eta = $("eta"), sub = $("etaSub"), now = Date.now();
+    $("lastAgo").textContent = lastAt === null ? "No moves yet" : agoWords(now - lastAt);
     if (finished) { eta.textContent = "It has ended."; sub.textContent = ""; return; }
-    const now = Date.now();
-    while (paceSamples.length > 1 && paceSamples[1][0] <= now - PACE_WINDOW_MS) paceSamples.shift();
-    // paceSamples[0] is the tower as it stood at the window start (or when we first saw it)
-    if (!paceSamples.length) { eta.textContent = "Measuring the pace…"; sub.textContent = ""; return; }
-    const observed = now - Math.max(paceSamples[0][0], now - PACE_WINDOW_MS);
-    if (observed < 5000) { eta.textContent = "Measuring the pace…"; sub.textContent = ""; return; }
-    const moves = lastMove - paceSamples[0][1];
-    if (moves <= 0) {
-      eta.textContent = observed >= PACE_WINDOW_MS ? "No moves in the last minute. At this pace, never." : `No moves in the last ${Math.round(observed / 1000)} seconds. At this pace, never.`;
+    if (firstAt === null || lastMove <= 0) {
+      eta.textContent = "Never, unless someone makes the first move.";
       sub.textContent = "";
       return;
     }
-    const rate = moves / (observed / 1000);
-    const remaining = TOTAL_NUM - lastMove;
-    const years = remaining / rate / YEAR_S;
+    const elapsedS = Math.max(1, (now - firstAt) / 1000);
+    const rate = lastMove / elapsedS;
+    const years = (TOTAL_NUM - lastMove) / rate / YEAR_S;
     eta.textContent = `At this pace the world ends in ${yearsWords(years)}.`;
     const ages = years / UNIVERSE_YEARS;
     const agesTxt = ages >= 1.5 ? `, about ${ages.toLocaleString("en-US", { maximumSignificantDigits: 2 })} times the age of the universe` : "";
-    sub.textContent = `${rateWords(rate)} over the last ${observed >= PACE_WINDOW_MS ? "minute" : Math.round(observed / 1000) + " seconds"}${agesTxt}.`.replace(/^./, (c) => c.toUpperCase());
+    sub.textContent = `${rateWords(rate)} on average since the first move ${agoWords(now - firstAt)}${agesTxt}.`.replace(/^./, (c) => c.toUpperCase());
   }
   setInterval(renderEta, 1000);
 

@@ -169,6 +169,13 @@ def insert(conn, n, at, door, who):
                  (who["client"] or "",))
 
 
+def first_and_last_at(conn):
+    """When the earliest and the latest logged moves were made (ISO-8601 UTC), or (None, None)."""
+    first = conn.execute("SELECT at FROM moves ORDER BY move ASC LIMIT 1").fetchone()
+    last = conn.execute("SELECT at FROM moves ORDER BY move DESC LIMIT 1").fetchone()
+    return (first[0] if first else None), (last[0] if last else None)
+
+
 def backfill_counts(conn) -> bool:
     """Additive migration: fill empty totals from an existing log. Returns whether it did."""
     if conn.execute("SELECT 1 FROM country_counts LIMIT 1").fetchone() or \

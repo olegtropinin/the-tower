@@ -61,9 +61,16 @@ already past 2^53.
   "pegs": {"A": [64, 63, "...", 7], "B": [6, 3], "C": [5, 4, 2, 1]},
   "next": {"move": 12346, "disk": 1, "from": "C", "to": "A"},
   "viewers": 3,
-  "by_door": {"web": 12000, "api": 300, "mcp": 45}
+  "by_door": {"web": 12000, "api": 300, "mcp": 45},
+  "first_move_at": "2026-12-07T19:45:26.369Z",
+  "last_move_at": "2026-12-08T03:20:11.042Z"
 }
 ```
+
+`first_move_at` / `last_move_at` are the ISO-8601 UTC times of the earliest and the latest
+logged moves (`null` before the first). They are shared facts from the server, so every
+viewer sees the same "last move … ago" and the same pace — the page's world-ends estimate
+is `move / (now − first_move_at)`, not something a tab measured and loses on reload.
 
 `pegs` lists disks bottom → top. `next` is `null` when finished. `viewers` = open SSE
 connections right now. `by_door` counts moves made through each door (persisted).
@@ -104,7 +111,7 @@ Door attribution: header `X-Door: web` → counted as `web`; any other request t
 
 - `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 - On connect: `event: state` with the full state object.
-- On each move: `event: move` with `{"move","disk","from","to","door","viewers"}`
+- On each move: `event: move` with `{"move","disk","from","to","door","at","country","client","viewers"}`
   (`door` is `web`, `api` or `mcp`, so pages can update `by_door` live).
 - Coalescing: if a client is more than 20 moves behind (burst), send it one
   `event: state` snapshot instead of the backlog. The client never assumes it saw

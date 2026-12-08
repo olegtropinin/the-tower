@@ -99,8 +99,21 @@ class StateAndMoves(ServerTest):
             "pegs": {"A": list(range(64, 0, -1)), "B": [], "C": []},
             "next": {"move": 1, "disk": 1, "from": "A", "to": "B"},
             "viewers": 0, "by_door": {"web": 0, "api": 0, "mcp": 0},
+            "first_move_at": None, "last_move_at": None,
             "online": {"web": 0, "api": 1, "mcp": 0},  # the reader itself is an api client
             "live": {"used": 0, "cap": 1000, "poll_seconds": 4}})
+
+    def test_move_times_are_shared_facts_from_the_log_not_from_a_viewer(self):
+        # Prevents: each tab inventing its own pace and "last move" that reset on reload.
+        _, first = self.srv.move()
+        start = first["state"]["first_move_at"]
+        self.assertRegex(start, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertEqual(first["state"]["last_move_at"], start)
+        time.sleep(0.01)
+        _, second = self.srv.move()
+        self.assertEqual(second["state"]["first_move_at"], start, "the start never moves")
+        self.assertGreater(second["state"]["last_move_at"], start)
+        self.assertEqual(self.srv.state()["last_move_at"], second["state"]["last_move_at"])
 
     def test_empty_post_makes_the_next_move_and_returns_it_with_the_new_state(self):
         status, data = self.srv.move()
@@ -303,10 +316,11 @@ class Events(ServerTest):
             self.assertIn("X-Accel-Buffering: no", headers)
             event, state = sse.next_event()
             self.assertEqual((event, state["move"], state["viewers"]), ("state", 0, 1))
-            self.srv.move()
-            self.assertEqual(sse.next_move(), ("move", {"move": 1, "disk": 1, "from": "A", "to": "B",
+            _, data = self.srv.move()
+            event, payload = sse.next_move()
+            self.assertEqual((event, payload), ("move", {"move": 1, "disk": 1, "from": "A", "to": "B",
                                                          "door": "api", "viewers": 1, "country": None,
-                                                         "client": None}))
+                                                         "client": None, "at": data["state"]["last_move_at"]}))
             self.srv.move(headers={"X-Door": "web"})
             self.assertEqual(sse.next_move()[1]["door"], "web")
         finally:
@@ -819,13 +833,16 @@ class Persistence(ServerProcess, unittest.TestCase):
             proc = self.start(db, port)
             self.call(port, "POST", "/api/move", {"X-Door": "web"})
             self.call(port, "POST", "/api/move")
-            self.call(port, "POST", "/api/move")
+            before = self.call(port, "POST", "/api/move")["state"]
             proc.terminate()
             self.assertEqual(proc.wait(10), 0, "SIGTERM should shut down cleanly")
             port = free_port()
             proc = self.start(db, port)
             state = self.call(port, "GET", "/api/state")
             self.assertEqual((state["move"], state["by_door"]), (3, {"web": 1, "api": 2, "mcp": 0}))
+            self.assertEqual((state["first_move_at"], state["last_move_at"]),
+                             (before["first_move_at"], before["last_move_at"]),
+                             "pace and last-move time come back from the log after a restart")
             proc.terminate()
             proc.wait(10)
 

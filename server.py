@@ -161,6 +161,8 @@ class Tower:
         self._inflight_cond = threading.Condition()
         n, by_door = store.load()
         self._snap = (n, by_door)              # replaced, never mutated: lock-free consistent reads
+        # Wall-clock facts every viewer shares (pace, "last move ago"): from the log, not a tab.
+        self._first_at, self._last_at = movelog.first_and_last_at(store.conn)
         self.live = live.Broadcaster(self._snap, self.state, self.online)
         self.fanout = live.Fanout(self.live, HEARTBEAT_SECONDS, stall_timeout=Handler.timeout)
 
@@ -179,6 +181,8 @@ class Tower:
             "next": nxt.as_dict() if nxt else None,
             "viewers": len(self.viewers),
             "by_door": dict(by_door),
+            "first_move_at": self._first_at,
+            "last_move_at": self._last_at,
             "online": self.online(),
             # Same for every requester (the response is cached for web pages): the page opens
             # a stream while used < cap, otherwise it polls /api/state every poll_seconds.
@@ -201,10 +205,13 @@ class Tower:
                     "error": result.code, "message": result.message, "state": self.state()}
             new_by_door = dict(by_door, **{door: by_door[door] + 1})
             at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
-            self.store.save(result.move, new_by_door, (at.replace("+00:00", "Z"), door, who))  # commit first ...
+            at = at.replace("+00:00", "Z")
+            self.store.save(result.move, new_by_door, (at, door, who))  # commit first ...
+            self._first_at = self._first_at or at
+            self._last_at = at
             snap = self._snap = (result.move, new_by_door)
             moved = result.as_dict()
-            self.live.publish_move(snap, dict(moved, door=door, **who))  # ... then hand to the broadcaster
+            self.live.publish_move(snap, dict(moved, door=door, at=at, **who))  # ... then hand to the broadcaster
         return 200, {"moved": moved, "state": self.state(snap)}
 
     def moved_by(self, n):
