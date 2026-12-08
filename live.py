@@ -36,13 +36,25 @@ def sse(event, data) -> bytes:
 class Frame:
     """What every viewer writes for one generation. The snapshot is rendered at most once."""
 
-    def __init__(self, gen, data, snap, render, snapshot=None):
+    def __init__(self, gen, data, snap, render, snapshot=None, move_offsets=(), moves_end=0):
         self.gen = gen
         self.data = data          # bytes to send to a viewer that saw generation gen - 1
         self.snap = snap          # tower snapshot as of this frame
+        self.move_offsets = move_offsets  # (move number, byte offset) of each move event in data
+        self._moves_end = moves_end       # where the move events end (a viewers event may follow)
         self._render = render
         self._snapshot = snapshot
         self._lock = threading.Lock()
+
+    def data_after(self, known_move) -> bytes:
+        """This frame's bytes minus the move events a viewer already has (its opening state
+        may be newer than the previous frame). Never cuts inside an event."""
+        for move, offset in self.move_offsets:
+            if move > known_move:
+                return self.data[offset:]
+        if self.move_offsets:  # every move is known: only what follows them (a viewers event)
+            return self.data[self._moves_end:]
+        return self.data
 
     def snapshot(self) -> bytes:
         """`event: state` as of this frame, for new viewers and viewers that fell behind."""
@@ -80,18 +92,32 @@ class Broadcaster:
         if not events and not online_changed:
             return False
         self._last_online = online
-        snapshot = None
+        snapshot, offsets, moves_end = None, [], 0
         if len(events) > COALESCE_AFTER:
             data = snapshot = sse("state", self.render_state(snap))
         else:
-            parts = [sse("move", dict(e, viewers=online["web"])) for e in events]
+            parts = []
+            for e in events:
+                offsets.append((e["move"], moves_end))
+                parts.append(sse("move", dict(e, viewers=online["web"])))
+                moves_end += len(parts[-1])
             if online_changed:
                 parts.append(sse("viewers", {"viewers": online["web"], "online": online}))
             data = b"".join(parts)
+        frame = Frame(self.frame.gen + 1, data, snap, self.render_state, snapshot, offsets, moves_end)
         with self.cond:
-            self.frame = Frame(self.frame.gen + 1, data, snap, self.render_state, snapshot)
+            self.frame = frame
             self.cond.notify_all()
         return True
+
+    def opening(self):
+        """(generation, snapshot) for a new viewer: the latest COMMITTED state, not the last frame's.
+
+        Read under the movers' lock, so every move in that snapshot is either in a frame up to
+        that generation or still pending for the next one, where data_after() skips it.
+        """
+        with self.pending_lock:
+            return self.frame.gen, self.snap
 
     def current(self) -> Frame:
         return self.frame
@@ -118,10 +144,10 @@ class Broadcaster:
 
 
 class _Conn:
-    __slots__ = ("sock", "gen", "done", "remainder", "last_write", "stalled_since")
+    __slots__ = ("sock", "gen", "known", "done", "remainder", "last_write", "stalled_since")
 
-    def __init__(self, sock, gen):
-        self.sock, self.gen, self.done = sock, gen, threading.Event()
+    def __init__(self, sock, gen, known):
+        self.sock, self.gen, self.known, self.done = sock, gen, known, threading.Event()
         self.remainder, self.last_write, self.stalled_since = b"", time.monotonic(), None
 
 
@@ -137,10 +163,13 @@ class Fanout:
         self.joining = []
         self.conns = {}
 
-    def attach(self, sock, gen) -> threading.Event:
-        """Hand over a viewer that has seen frame `gen`. The returned Event is set when it is done."""
+    def attach(self, sock, gen, known_move) -> threading.Event:
+        """Hand over a viewer that is at frame `gen` and has seen moves up to `known_move`.
+
+        The returned Event is set when the viewer is done.
+        """
         sock.setblocking(False)
-        conn = _Conn(sock, gen)
+        conn = _Conn(sock, gen, known_move)
         with self.lock:
             self.joining.append(conn)
         return conn.done
@@ -190,8 +219,10 @@ class Fanout:
                     self._drop(conn)
                 return
         if conn.gen != frame.gen:
-            data = frame.data if conn.gen == frame.gen - 1 else frame.snapshot()
-            conn.gen = frame.gen
+            data = frame.data_after(conn.known) if conn.gen == frame.gen - 1 else frame.snapshot()
+            conn.gen, conn.known = frame.gen, max(conn.known, frame.snap[0])
+            if not data:
+                return
         elif now - conn.last_write >= self.heartbeat:
             data = b": ping\n\n"
         else:

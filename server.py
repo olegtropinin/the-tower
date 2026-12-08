@@ -100,6 +100,8 @@ class Store:
         self.conn.execute("INSERT OR IGNORE INTO tower VALUES (1, '0', '0', '0', '0')")
         for statement in movelog.SCHEMA:
             self.conn.execute(statement)
+        if movelog.backfill_counts(self.conn):
+            log.info("move log: country and client totals backfilled from the existing log")
         self.conn.commit()
 
     def load(self):
@@ -141,13 +143,14 @@ class Store:
 
 class Tower:
     def __init__(self, store, max_viewers=1000, online_window=300.0, clock=time.monotonic,
-                 geo=None, stats_ttl=5.0):
+                 geo=None, stats_ttl=5.0, poll_seconds=4):
         self.store = store
         self.geo = geo or geoip.GeoIP()
         self.stats_ttl = stats_ttl
         self._stats_cache = (float("-inf"), None)
         self._stats_lock = threading.Lock()   # single flight: concurrent misses wait for one scan
         self.max_viewers = max_viewers
+        self.poll_seconds = poll_seconds      # how often a page without a live slot should poll
         self.lock = threading.Lock()          # serialises every move
         self.viewers_lock = threading.Lock()
         self.viewers = set()
@@ -177,6 +180,9 @@ class Tower:
             "viewers": len(self.viewers),
             "by_door": dict(by_door),
             "online": self.online(),
+            # Same for every requester (the response is cached for web pages): the page opens
+            # a stream while used < cap, otherwise it polls /api/state every poll_seconds.
+            "live": {"used": len(self.viewers), "cap": self.max_viewers, "poll_seconds": self.poll_seconds},
         }
 
     def who(self, address, client):
@@ -325,7 +331,7 @@ TOOLS = [
         "description": (
             "Who made move number `move` of the shared tower: when, through which door (web, api, mcp), "
             "from which country and with which client. IP addresses are never stored. Moves made "
-            "before the log existed have no entry."),
+            "before the log existed have no entry. Client names are self-declared by whoever moved and may be inaccurate; they come from a fixed list of known products, anything else is \"other\"."),
         "inputSchema": {"type": "object", "properties": {"move": {"type": "integer", "minimum": 1}},
                         "required": ["move"], "additionalProperties": False},
         "annotations": {"title": "Who made a move", "readOnlyHint": True, "openWorldHint": False},
@@ -334,7 +340,7 @@ TOOLS = [
         "name": "recent_moves",
         "description": (
             "The move log, newest first: up to `limit` (1-200, default 50) moves before move `before`. "
-            "Page with next_before."),
+            "Page with next_before. Client names are self-declared by whoever moved and may be inaccurate; they come from a fixed list of known products, anything else is \"other\"."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -347,7 +353,7 @@ TOOLS = [
     },
     {
         "name": "move_stats",
-        "description": "Who moves the tower: top countries, top clients, logged moves.",
+        "description": "Who moves the tower: top countries, top clients, logged moves. Client names are self-declared by whoever moved and may be inaccurate; they come from a fixed list of known products, anything else is \"other\".",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"title": "Move statistics", "readOnlyHint": True, "openWorldHint": False},
     },
@@ -437,12 +443,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _json(self, status, obj, headers=()):
+    def _json(self, status, obj, headers=(), cache_control="no-store"):
         body = json.dumps(obj, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         for k, v in headers:
             self.send_header(k, v)
         self.end_headers()
@@ -527,7 +533,11 @@ class Handler(BaseHTTPRequestHandler):
                      "/healthz": self._healthz, "/api/moves": self._get_moves, "/api/stats": self._get_stats})
 
     def do_HEAD(self):
-        self._route({"/api/state": self._get_state, "/api": self._describe, "/healthz": self._healthz})
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/api/moves/"):
+            return self._route({path: lambda: self._get_moved_by(path[len("/api/moves/"):])})
+        self._route({"/api/state": self._get_state, "/api": self._describe, "/healthz": self._healthz,
+                     "/api/moves": self._get_moves, "/api/stats": self._get_stats})
 
     def do_POST(self):
         with self.app.inflight():  # shutdown waits for these responses before closing the store
@@ -585,7 +595,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_state(self):
         self._note_api_client()
-        self._json(200, self.app.state())
+        # Pages share one answer per second through nginx's cache; machines always get a fresh one.
+        cache = "public, max-age=1" if self._is_web() else "no-store"
+        self._json(200, self.app.state(), [("Vary", "X-Door")], cache_control=cache)
 
     def _describe(self):
         self._json(200, API_DESCRIPTION)
@@ -640,7 +652,8 @@ class Handler(BaseHTTPRequestHandler):
             registered = self.app.add_viewer(viewer)
             if not registered:
                 return self._json(503, {"error": "too_many_viewers",
-                                        "message": "Too many viewers right now; retry soon."}, [("Retry-After", "30")])
+                                        "message": "All live slots are taken; poll /api/state instead."},
+                                  [("Retry-After", "60")])
             self.close_connection = True
             # A small kernel send buffer keeps a stalled viewer from buffering thousands of stale
             # events in the kernel: it blocks instead, falls behind, and catches up by snapshot.
@@ -662,11 +675,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.remove_viewer(viewer)
 
     def _stream(self):
-        """Send the opening snapshot, then hand the socket to the fan-out thread until it is done."""
-        frame = self.app.live.current()
-        self._write(b"retry: 3000\n" + frame.snapshot())
-        done = self.app.fanout.attach(self.connection, frame.gen)
-        while not done.wait(1.0) and not self.app.closed.is_set():
+        """Send the current committed state, then hand the socket to the fan-out thread."""
+        gen, snap = self.app.live.opening()
+        self._write(b"retry: 3000\n" + live.sse("state", self.app.state(snap)))
+        done = self.app.fanout.attach(self.connection, gen, snap[0])
+        # The fan-out thread sets `done` when the viewer leaves and for every viewer at shutdown.
+        # The timeout is only a backstop: a 1 s wake-up in each of 3,000 parked threads cost
+        # 115% of a core with nothing happening (0.9% at 60 s).
+        while not done.wait(60.0) and not self.app.closed.is_set():
             pass
 
     def _write(self, data):
@@ -726,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 KNOWN_PATHS = {"/api/state": "GET, HEAD", "/api/events": "GET", "/api": "GET, HEAD",
-               "/api/moves": "GET", "/api/stats": "GET",
+               "/api/moves": "GET, HEAD", "/api/stats": "GET, HEAD",
                "/healthz": "GET, HEAD", "/api/move": "POST", "/mcp": "POST"}
 
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -792,8 +808,8 @@ class TowerServer(ThreadingHTTPServer):
 
 def make_server(host, port, db_path, max_viewers=1000, public_dir=None,
                 online_window=300.0, online_tick=10.0, clock=time.monotonic,
-                geo=None, stats_ttl=5.0, live_tick=0.2):
-    app = Tower(Store(db_path), max_viewers, online_window, clock, geo, stats_ttl)
+                geo=None, stats_ttl=5.0, live_tick=0.2, poll_seconds=4):
+    app = Tower(Store(db_path), max_viewers, online_window, clock, geo, stats_ttl, poll_seconds)
     httpd = TowerServer((host, port), app, public_dir or Path(__file__).resolve().parent / "public")
     threading.Thread(target=app.run_broadcaster, args=(live_tick, online_tick), daemon=True,
                      name="broadcaster").start()
@@ -816,11 +832,11 @@ def _load_geoip(path):
     started = time.monotonic()
     try:
         geo = geoip.GeoIP.load(path)
-    except (OSError, ValueError, EOFError) as e:
-        log.error("GeoIP file unusable, every country will be null: %s", e)
+    except Exception as e:  # any failure (zlib.error included) must not crash-loop the service
+        log.error("GeoIP file unusable, every country will be null: %s: %s", type(e).__name__, e)
         return geoip.GeoIP()
-    log.info("GeoIP: %d IPv4 + %d IPv6 ranges from %s in %.1f s",
-             len(geo.v4), len(geo.v6), path, time.monotonic() - started)
+    log.info("GeoIP: %d IPv4 + %d IPv6 ranges from %s in %.1f s (%d rows without a valid country skipped)",
+             len(geo.v4), len(geo.v6), path, time.monotonic() - started, geo.skipped)
     return geo
 
 
@@ -831,6 +847,7 @@ def main():
     db = os.environ.get("HANOI_DB", "./hanoi.db")
     server = make_server(host, port, db, _env_int("HANOI_MAX_VIEWERS", 1000),
                          online_window=_env_int("HANOI_ONLINE_WINDOW", 300),
+                         poll_seconds=_env_int("HANOI_POLL_SECONDS", 4),
                          geo=_load_geoip(os.environ.get("HANOI_GEOIP_CSV")))
     def stop(signum, frame):
         # Ask serve_forever to return at its next loop boundary, from another thread (shutdown()

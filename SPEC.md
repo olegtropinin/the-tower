@@ -143,7 +143,7 @@ Every successful move is logged, and the log is public. "Who" without accounts m
 | `at` | UTC ISO-8601 time | |
 | `door` | `web` / `api` / `mcp` | |
 | `country` | ISO 3166-1 alpha-2 (`KZ`), or `null` when unknown | from the client address via DB-IP Lite |
-| `client` | MCP `clientInfo.name` + version from `initialize` when known (per MCP session), else a short product token from `User-Agent` (`curl/8.7`, `Chrome`, `Safari`, `python-requests`), max 40 chars, printable ASCII only | tells humans from agents and which agent |
+| `client` | a known product as `name/major.minor` (`curl/8.7`, `Chrome/131`, `claude-code/2.0`) from an allowlist kept as data in `movelog.py`; anything else is `other`. Source: MCP `clientInfo` (carried in `Mcp-Session-Id`), else `User-Agent`. Self-declared, forgeable, shown as such | tells humans from agents and which agent, without serving free text (spam, prompt injection into other agents) |
 
 - **The IP address is never stored** (not in the DB, not in app logs). nginx access logs are
   out of scope.

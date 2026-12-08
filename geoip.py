@@ -9,10 +9,13 @@ import array
 import bisect
 import gzip
 import ipaddress
+import re
 import socket
+import sys
 from typing import Optional
 
 UNKNOWN = "ZZ"
+_COUNTRY = re.compile(r"[A-Z]{2}")
 
 
 class _Table:
@@ -53,7 +56,10 @@ class GeoIP:
 
     @classmethod
     def load(cls, path) -> "GeoIP":
+        """Raises on a broken file (bad range, unsorted, bad gzip); skips rows whose country
+        code is not exactly two uppercase letters, which then resolve to None."""
         geo = cls()
+        geo.skipped = 0
         with open(path, "rb") as raw:
             gzipped = raw.read(2) == b"\x1f\x8b"
         opener = gzip.open if gzipped else open
@@ -64,12 +70,13 @@ class GeoIP:
                     continue
                 try:
                     start, end, cc = (part.strip().strip('"') for part in line.split(","))
-                    if len(cc) != 2:
-                        raise ValueError(f"country code {cc!r}")
+                    if not _COUNTRY.fullmatch(cc):
+                        geo.skipped += 1
+                        continue
                     if ":" in start:
-                        geo.v6.append(_v6(start), _v6(end), cc.upper().encode())
+                        geo.v6.append(_v6(start), _v6(end), cc.encode())
                     else:
-                        geo.v4.append(_v4(start), _v4(end), cc.upper().encode())
+                        geo.v4.append(_v4(start), _v4(end), cc.encode())
                 except (ValueError, OSError) as e:
                     raise ValueError(f"{path}:{line_no}: {e}") from None
         geo.loaded = len(geo.v4) + len(geo.v6) > 0
@@ -94,3 +101,28 @@ def _v4(text):
 
 def _v6(text):
     return int.from_bytes(socket.inet_pton(socket.AF_INET6, text), "big")
+
+
+def verify(path) -> int:
+    """`python3 geoip.py verify <path>`: exit 0 only if the file loads and knows 8.8.8.8.
+
+    For deploys: run it before pointing the live symlink at a new file.
+    """
+    try:
+        geo = GeoIP.load(path)
+    except Exception as e:
+        print(f"FAIL {path}: {type(e).__name__}: {e}")
+        return 1
+    country = geo.country("8.8.8.8")
+    if not geo.loaded or country is None:
+        print(f"FAIL {path}: loaded={geo.loaded}, 8.8.8.8 -> {country}")
+        return 1
+    print(f"OK {path}: {len(geo.v4)} IPv4 + {len(geo.v6)} IPv6 ranges, {geo.skipped} rows skipped, "
+          f"8.8.8.8 -> {country}")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "verify":
+        sys.exit("usage: python3 geoip.py verify <dbip-country-lite.csv[.gz]>")
+    sys.exit(verify(sys.argv[2]))

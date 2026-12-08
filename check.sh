@@ -137,12 +137,12 @@ expect "move 6 not made yet is 404"     "$(req GET /api/moves/6)" 404
 expect "newest-first page of 2"         "$(req GET '/api/moves?limit=2' >/dev/null; json $TMP/body '[m["move"] for m in j["moves"]], j["next_before"]')" "([5, 4], 4)"
 expect "limit over 200 is 400"          "$(req GET '/api/moves?limit=201')" 400
 expect "stats count logged moves"       "$(req GET /api/stats >/dev/null; json $TMP/body 'j["logged_moves"], j["countries"]')" "(5, [{'country': 'GB', 'moves': 1}])"
-INIT='{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check-agent","version":"1.0"}}}'
+INIT='{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.0.14"}}}'
 SESSION=$(curl -s -D - -o /dev/null -H 'Content-Type: application/json' -d "$INIT" "$BASE/mcp" | tr -d '\r' | awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}')
 expect "initialize issues a session id" "$([ -n "$SESSION" ] && echo yes)" yes
 mcp '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"make_move"}}' -H "Mcp-Session-Id: $SESSION" >/dev/null
 mcp '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"who_moved","arguments":{"move":6}}}' >/dev/null
-expect "who_moved names the MCP client" "$(json $TMP/body 'j["result"]["structuredContent"]["client"]')" check-agent/1.0
+expect "who_moved names the MCP client" "$(json $TMP/body 'j["result"]["structuredContent"]["client"]')" claude-code/2.0
 expect "control: grep sees DB contents" "$(cat "$TMP"/hanoi.db* | grep -c 'curl/8.7' | tr -d ' ' | sed 's/^[1-9][0-9]*$/found/')" found
 expect "IP address not in the DB files" "$(cat "$TMP"/hanoi.db* | grep -c "$GB")" 0
 expect "IP address not in the app log"  "$(grep -c "$GB" "$TMP/server.log")" 0

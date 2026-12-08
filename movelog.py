@@ -1,11 +1,16 @@
 """The public move log: who made each move, without ever storing an IP address.
 
-"Who" is two facts: the country (from the address, via geoip.py) and the client (MCP
-clientInfo or a User-Agent product token). The address is used for the country lookup
-and then dropped.
+"Who" is two facts: the country (from the address, via geoip.py) and the client. The
+address is used for the country lookup and then dropped.
+
+The client is never free text. Self-declared names (User-Agent, MCP clientInfo) are mapped
+through an allowlist of known products to a canonical token, everything else is "other":
+the names are shown on a public leaderboard and handed to other LLM agents over MCP, so an
+open text field would be a spam and prompt-injection channel.
 """
 
 import base64
+import re
 import secrets
 from typing import Optional
 
@@ -16,57 +21,126 @@ SCHEMA = (
     # and padding to 20 digits makes text order equal numeric order up to 2^64 - 1.
     "CREATE TABLE IF NOT EXISTS moves (move TEXT PRIMARY KEY, at TEXT NOT NULL, door TEXT NOT NULL,"
     " country TEXT, client TEXT) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS moves_by_country ON moves (country)",
-    "CREATE INDEX IF NOT EXISTS moves_by_client ON moves (client)",
+    # Per-country and per-client totals, updated in the move's transaction, so /api/stats reads
+    # two small tables instead of scanning the log. '' stands for unknown.
+    "CREATE TABLE IF NOT EXISTS country_counts (country TEXT PRIMARY KEY, moves INTEGER NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS client_counts (client TEXT PRIMARY KEY, moves INTEGER NOT NULL) WITHOUT ROWID",
+    # The stats no longer aggregate over moves, so these only cost a write per move.
+    "DROP INDEX IF EXISTS moves_by_country",
+    "DROP INDEX IF EXISTS moves_by_client",
 )
 COLUMNS = "move, at, door, country, client"
 MAX_LIMIT = 200
-CLIENT_MAX = 40
-_UNSAFE = set('<>&"\'`')
+OTHER = "other"
 
 
 def key(n: int) -> str:
     return f"{n:020d}"
 
 
-# ---------------------------------------------------------------- identity
+# ---------------------------------------------------------------- client allowlist
 
-def sanitize(text) -> Optional[str]:
-    """Printable ASCII only, no markup characters, whitespace collapsed, at most 40 chars."""
-    if not isinstance(text, str):
-        return None
-    kept = "".join(ch for ch in text[:1000] if " " <= ch <= "~" and ch not in _UNSAFE)
-    return " ".join(kept.split())[:CLIENT_MAX].strip() or None
+# Browser families, by the marker in a Mozilla/5.0 User-Agent, checked in this order
+# (Edge, Opera and Samsung also claim Chrome and Safari; Chrome on iOS claims Mobile Safari).
+UA_BROWSERS = (
+    ("SamsungBrowser/", "Samsung Internet"),
+    ("Edg/", "Edge"), ("EdgA/", "Edge"), ("EdgiOS/", "Edge"),
+    ("OPR/", "Opera"),
+    ("CriOS/", "Chrome"), ("FxiOS/", "Firefox"),
+    ("Firefox/", "Firefox"),
+    ("Chrome/", "Chrome"),
+)
+# Tools, by a product token anywhere in the User-Agent (lowercased name) ->
+# (canonical name, append major.minor?). Go's version is the HTTP version, not useful.
+UA_TOOLS = {
+    "curl": ("curl", True),
+    "wget": ("Wget", True),
+    "httpie": ("HTTPie", True),
+    "python-requests": ("python-requests", True),
+    "python-httpx": ("python-httpx", True),
+    "aiohttp": ("aiohttp", True),
+    "node": ("node", False),
+    "undici": ("node", False),
+    "node-fetch": ("node", False),
+    "go-http-client": ("Go-http-client", False),
+    "okhttp": ("okhttp", True),
+    "java": ("Java", True),
+}
+# MCP clientInfo.name (lowercased) -> canonical name; major.minor of the version is appended.
+MCP_CLIENTS = {
+    "claude-code": "claude-code",
+    "claude-ai": "claude-ai",
+    "claude desktop": "Claude Desktop",
+    "cursor": "cursor",
+    "cursor-vscode": "cursor",
+    "vscode": "vscode",
+    "visual studio code": "vscode",
+    "windsurf": "windsurf",
+    "zed": "zed",
+    "cline": "cline",
+    "continue": "continue",
+    "goose": "goose",
+    "mcp": "mcp",
+    "mcp-inspector": "mcp-inspector",
+    "openai-mcp": "ChatGPT",
+    "chatgpt": "ChatGPT",
+}
+CANONICAL_NAMES = ({name for _, name in UA_BROWSERS} | {"Safari", "Mobile Safari"}
+                   | {name for name, _ in UA_TOOLS.values()} | set(MCP_CLIENTS.values()) | {OTHER})
+_VERSION = re.compile(r"\d{1,4}(?:\.\d{1,4})?")  # major.minor, digits only: nothing else gets through
 
 
-_BROWSERS = (("Edg/", "Edge"), ("OPR/", "Opera"), ("CriOS/", "Chrome"), ("FxiOS/", "Firefox"),
-             ("Firefox/", "Firefox"), ("Chrome/", "Chrome"), ("Safari/", "Safari"))
+def _version(version) -> Optional[str]:
+    match = _VERSION.match(version) if isinstance(version, str) else None
+    return match.group() if match else None
+
+
+def _with_version(name, version):
+    short = _version(version)
+    return f"{name}/{short}" if short else name
 
 
 def client_from_user_agent(user_agent) -> Optional[str]:
-    """A short product token: a browser family, or the tool's name/major.minor."""
+    """Canonical client for a User-Agent; None when there is none, "other" when unknown."""
     if not isinstance(user_agent, str) or not user_agent.strip():
         return None
     user_agent = user_agent[:1000]
     if user_agent.startswith("Mozilla/"):
-        return next((name for marker, name in _BROWSERS if marker in user_agent), "Browser")
-    name, _, version = user_agent.split()[0].partition("/")
-    version = ".".join(version.split(".")[:2])
-    return sanitize(f"{name}/{version}" if version else name)
+        browser = next((name for marker, name in UA_BROWSERS if marker in user_agent), None)
+        if browser:
+            return browser
+        if "Safari/" in user_agent:
+            return "Mobile Safari" if "Mobile/" in user_agent else "Safari"
+        return OTHER
+    for token in user_agent.split()[:10]:
+        name, _, version = token.partition("/")
+        known = UA_TOOLS.get(name.lower())
+        if known:
+            canonical, versioned = known
+            return _with_version(canonical, version) if versioned else canonical
+    return OTHER
 
 
 def client_from_client_info(info) -> Optional[str]:
+    """Canonical client for an MCP clientInfo; None when absent, "other" when unknown."""
     if not isinstance(info, dict) or not isinstance(info.get("name"), str):
         return None
-    version = info.get("version")
-    return sanitize(f"{info['name']}/{version}" if isinstance(version, str) and version else info["name"])
+    canonical = MCP_CLIENTS.get(info["name"].strip().lower()[:100])
+    return _with_version(canonical, info.get("version")) if canonical else OTHER
+
+
+def is_canonical(token) -> bool:
+    if not isinstance(token, str):
+        return False
+    name, slash, major = token.partition("/")
+    return name in CANONICAL_NAMES and (not slash or bool(_VERSION.fullmatch(major)))
 
 
 def new_session_id(client: Optional[str]) -> str:
-    """Mcp-Session-Id that carries its client name, so nothing is kept per session on the server.
+    """Mcp-Session-Id that carries its canonical client, so nothing is kept per session.
 
-    Random part for uniqueness; the client part is only what the client itself declared,
-    so a forged id gains nothing a forged clientInfo would not. Visible ASCII only.
+    Random part for uniqueness. The client part is re-checked against the allowlist when it
+    comes back, so a forged id can only claim a client that a forged clientInfo could too.
     """
     encoded = base64.urlsafe_b64encode((client or "").encode()).decode().rstrip("=")
     return f"{secrets.token_hex(16)}.{encoded}"
@@ -77,16 +151,32 @@ def client_from_session_id(session_id) -> Optional[str]:
         return None
     encoded = session_id.split(".", 1)[1][:200]
     try:
-        return sanitize(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("ascii"))
+        token = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("ascii")
     except (ValueError, UnicodeDecodeError):
         return None
+    return token if is_canonical(token) else None
 
 
 # ---------------------------------------------------------------- queries
 
 def insert(conn, n, at, door, who):
+    """The log row and both totals; the caller's transaction makes them land together."""
     conn.execute(f"INSERT INTO moves ({COLUMNS}) VALUES (?, ?, ?, ?, ?)",
                  (key(n), at, door, who["country"], who["client"]))
+    conn.execute("INSERT INTO country_counts VALUES (?, 1) ON CONFLICT(country) DO UPDATE SET moves = moves + 1",
+                 (who["country"] or "",))
+    conn.execute("INSERT INTO client_counts VALUES (?, 1) ON CONFLICT(client) DO UPDATE SET moves = moves + 1",
+                 (who["client"] or "",))
+
+
+def backfill_counts(conn) -> bool:
+    """Additive migration: fill empty totals from an existing log. Returns whether it did."""
+    if conn.execute("SELECT 1 FROM country_counts LIMIT 1").fetchone() or \
+            not conn.execute("SELECT 1 FROM moves LIMIT 1").fetchone():
+        return False
+    conn.execute("INSERT INTO country_counts SELECT COALESCE(country, ''), COUNT(*) FROM moves GROUP BY 1")
+    conn.execute("INSERT INTO client_counts SELECT COALESCE(client, ''), COUNT(*) FROM moves GROUP BY 1")
+    return True
 
 
 def _entry(row) -> dict:
@@ -110,14 +200,15 @@ def page(conn, before=None, limit=50) -> dict:
 
 
 def stats(conn) -> dict:
+    """Reads only the two totals tables: cost does not grow with the log."""
     def top(column, limit):
         return [{column: value, "moves": count} for value, count in conn.execute(
-            f"SELECT {column}, COUNT(*) AS c FROM moves WHERE {column} IS NOT NULL"
-            f" GROUP BY {column} ORDER BY c DESC, {column} LIMIT ?", (limit,))]
+            f"SELECT {column}, moves FROM {column}_counts WHERE {column} != ''"
+            f" ORDER BY moves DESC, {column} LIMIT ?", (limit,))]
     return {
         "countries": top("country", 50),
         "clients": top("client", 20),
-        "logged_moves": conn.execute("SELECT COUNT(*) FROM moves").fetchone()[0],
+        "logged_moves": conn.execute("SELECT COALESCE(SUM(moves), 0) FROM country_counts").fetchone()[0],
     }
 
 
