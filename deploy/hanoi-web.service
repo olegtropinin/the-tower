@@ -12,13 +12,15 @@ Environment=BIND=127.0.0.1
 Environment=HANOI_DB=/var/lib/hanoi/hanoi.db
 Environment=HANOI_GEOIP_CSV=/opt/hanoi/data/dbip-country-lite.csv.gz
 Environment=PYTHONUNBUFFERED=1
+# Measured on this container 2026-12-08: 3000 streams = ~2.7-3k threads, 145 MB RSS, moves unaffected.
+Environment=HANOI_MAX_VIEWERS=3000
 ExecStart=/usr/bin/python3 server.py
 Restart=always
 RestartSec=3
 StateDirectory=hanoi
 StateDirectoryMode=0750
 LimitNOFILE=8192
-TasksMax=2048
+TasksMax=4096
 MemoryMax=1G
 # Never more than 1.5 of the 4 cores: a crowd slows the tower, not the neighbours.
 CPUQuota=150%

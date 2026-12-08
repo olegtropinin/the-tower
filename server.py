@@ -771,7 +771,7 @@ API_DESCRIPTION = {
 
 class TowerServer(ThreadingHTTPServer):
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 1024  # bursts of thousands of connects: kernel caps it at somaxconn
     _last_accept_error = 0.0
 
     def __init__(self, address, app, public_dir):
