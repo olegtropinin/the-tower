@@ -881,6 +881,14 @@ class MCP(ServerTest):
                          ["get_tower", "make_move", "who_moved", "recent_moves", "move_stats"])
         self.assertIn("no arguments", data["result"]["tools"][1]["description"])
 
+    def test_every_tool_argument_is_described_and_every_tool_annotated(self):
+        # Agents choose tools and fill arguments from these schemas; directories score them too.
+        _, data = self.rpc("tools/list")
+        for tool in data["result"]["tools"]:
+            self.assertIn("readOnlyHint", tool["annotations"], tool["name"])
+            for arg, schema in tool["inputSchema"]["properties"].items():
+                self.assertTrue(schema.get("description"), f"{tool['name']}.{arg} has no description")
+
     def test_get_tower_returns_state_as_structured_content_and_text(self):
         status, data = self.rpc("tools/call", {"name": "get_tower", "arguments": {}})
         result = data["result"]

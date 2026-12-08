@@ -339,7 +339,7 @@ TOOLS = [
             "Who made move number `move` of the shared tower: when, through which door (web, api, mcp), "
             "from which country and with which client. IP addresses are never stored. Moves made "
             "before the log existed have no entry. Client names are self-declared by whoever moved and may be inaccurate; they come from a fixed list of known products, anything else is \"other\"."),
-        "inputSchema": {"type": "object", "properties": {"move": {"type": "integer", "minimum": 1}},
+        "inputSchema": {"type": "object", "properties": {"move": {"type": "integer", "minimum": 1, "description": "Move number to look up, 1 to the current move."}},
                         "required": ["move"], "additionalProperties": False},
         "annotations": {"title": "Who made a move", "readOnlyHint": True, "openWorldHint": False},
     },
@@ -351,8 +351,8 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "before": {"type": "integer", "minimum": 1},
-                "limit": {"type": "integer", "minimum": 1, "maximum": movelog.MAX_LIMIT},
+                "before": {"type": "integer", "minimum": 1, "description": "Return moves numbered below this one; omit for the newest. Use next_before to page."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": movelog.MAX_LIMIT, "description": "How many moves to return, default 50."},
             },
             "additionalProperties": False,
         },
