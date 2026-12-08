@@ -59,6 +59,10 @@ Streamable HTTP in JSON-response mode. Tools: `get_tower` (no arguments), `make_
 results with `isError: true`), `who_moved {move}`, `recent_moves {before?, limit?}`
 and `move_stats`.
 
+Listed in the [official MCP Registry](https://registry.modelcontextprotocol.io) as
+`io.github.olegtropinin/the-tower`; the entry is [server.json](server.json). To publish a
+new version, bump `version` there, then `mcp-publisher login github && mcp-publisher publish`.
+
 ## Privacy
 
 Every move is logged publicly with its time, door, country and client — nothing that
